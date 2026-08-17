@@ -1,243 +1,193 @@
-# Case Study: Design a News Feed / Twitter Timeline
+# News Feed / Twitter Timeline
 
-## Requirements
+---
 
-### Functional
-- User can post tweets (280 characters + media)
-- User can follow/unfollow other users
-- Home timeline: see tweets from people you follow, in reverse chronological order
-- User timeline: see a specific user's tweets
-- Notifications: likes, retweets, mentions
+## 1. Problem
 
-### Non-Functional
-- High availability (99.99%)
-- Timeline loads in < 200ms
-- Support 500M users; 300M daily active users
-- 500M tweets/day (~5,800 writes/second)
-- Read-heavy: 1000:1 read:write
+Building a news feed for a social network at scale exposes fundamental tensions that cannot be resolved with naive approaches:
 
-## The Core Challenge: Feed Generation
+- **Write amplification vs read amplification:** If you pre-build feeds (push model), one celebrity tweet triggers 100M cache writes simultaneously. If you build feeds at read time (pull model), fetching from 1,000 followees on every timeline load is 1,000 DB reads per user.
+- **Celebrity/hotspot problem:** Taylor Swift tweets → 100M followers → 100M Redis operations in seconds → Redis cluster overloaded. Standard fan-out cannot handle accounts with tens of millions of followers.
+- **Timeline freshness:** Pre-built cached feeds go stale the moment a followee tweets. Purely dynamic feeds are always fresh but always expensive.
+- **Storage at scale:** Pre-building timelines for 300M daily active users with ordered tweet IDs requires petabytes of Redis storage. Most users are inactive; storing their timelines wastes memory.
+- **Global time ordering without a central clock:** Tweets from different writers must be globally sortable by creation time without a shared sequence number. A central counter is a write bottleneck and SPOF.
+- **Engagement metrics at scale:** `UPDATE tweets SET like_count = like_count + 1` at 5,800 tweets/second with thousands of concurrent likes per tweet — direct DB writes immediately cause hot-row contention.
+- **Read throughput:** 1000:1 read-to-write ratio. 300M DAU × several timeline refreshes/day = tens of billions of reads. A single database tier cannot serve this.
 
-The fundamental design question: **Fan-out on Write** vs **Fan-out on Read**.
+---
 
-### Fan-out on Write (Push Model)
+## 2. Solutions
 
-When a user tweets, immediately push the tweet to all followers' home timelines.
+### Solution A — Fan-out on Write (Push Model)
+
+When a user tweets, immediately push the tweet ID to all followers' cached timelines.
 
 ```
 User A tweets
     ↓
-Fan-out Service reads A's follower list (100 followers)
+Fan-out Service reads A's follower list
     ↓
-For each follower: insert tweet_id into follower's feed cache
+For each follower: ZADD feed:follower_id tweet_id timestamp (Redis sorted set)
     ↓
-When followers load timeline: just read from their pre-built feed cache
+Timeline read: ZREVRANGE feed:user_id 0 19  →  instant, O(1)
 ```
 
-**Data structure**: Each user has a sorted set in Redis:
+**Data structure per user:**
 ```
-feed:user_42 → [(tweet_id_1, timestamp_1), (tweet_id_2, timestamp_2), ...]
+feed:user_42 → sorted set: [(tweet_id_1, ts_1), (tweet_id_2, ts_2), ...]
 ```
 
-**Pros**:
-- Timeline read is O(1) — pre-built, just read from cache
-- Very fast timeline delivery
+Pros: Timeline reads are O(1) — pre-built, just read from cache.  
+Cons: Write amplification — 1 celebrity tweet = 10M+ cache writes. Storage cost for pre-built feeds.
 
-**Cons**:
-- Write amplification: celebrity with 10M followers → 10M cache writes per tweet
-- Celebrity tweets slow down the system
-- Follower list must be read on every write
-- Cache storage is large (all users' timelines cached)
+### Solution B — Fan-out on Read (Pull Model)
 
-### Fan-out on Read (Pull Model)
-
-When a user requests their timeline, dynamically fetch and merge tweets from everyone they follow.
+When a user opens their timeline, dynamically fetch tweets from all followees.
 
 ```
 User B opens app
     ↓
 Fetch B's following list [A, C, D, E, ...]
     ↓
-For each followed user: fetch their recent tweets
+For each followee: fetch their recent tweets
     ↓
-Merge all tweet lists, sort by time, return top N
+Merge all results, sort by timestamp, return top N
 ```
 
-**Pros**:
-- No write amplification — celebrity tweets are cheap
-- Always up-to-date (no stale cache)
-- No wasted storage for inactive users
+Pros: No write amplification — celebrity tweets are cheap to write.  
+Cons: Read is O(followings × DB_lookups). Slow for users following thousands of accounts.
 
-**Cons**:
-- Read is expensive: O(followings × db_lookups)
-- Slow for users who follow thousands of people
-- DB must handle massive read load at peak
+### Solution C — Hybrid Model (Actual Production Approach)
 
-### Hybrid Model (Twitter's Actual Approach)
-
-Use fan-out on write for most users; fan-out on read for celebrities (accounts with >N followers).
+Apply fan-out on write for regular users; apply fan-out on read for celebrities (accounts above a follower threshold — e.g., 1M followers).
 
 ```
 Regular user (< 1M followers) tweets:
-    → Fan-out on write → push to all followers' caches immediately
+    → Fan-out on write → push tweet_id to all followers' Redis sorted sets
 
 Celebrity (> 1M followers) tweets:
-    → Store tweet in their own timeline only (no push)
+    → Store in their own timeline only (no fan-out)
 
 User opens timeline:
-    → Load from pre-built feed cache (contains regular user tweets)
-    → For each celebrity they follow: fetch celebrity's recent tweets
-    → Merge celebrity tweets with cached feed
-    → Deliver merged timeline
+    1. Read pre-built feed from Redis (contains regular user tweets)
+    2. Fetch each celebrity the user follows → get their N recent tweets
+    3. Merge celebrity tweets into the pre-built feed in memory
+    4. Return merged, sorted timeline
 ```
 
-**This is Twitter's actual architecture** (they call it "die fanout" + celebrity special-casing).
-
-## Architecture Deep Dive
-
-### Tweet Creation
+### Solution D — Tweet Creation Pipeline
 
 ```
 POST /tweets {content, media}
     ↓
 Write Service
-    ├── Write tweet to Tweet DB (Snowflake ID for ordering)
-    ├── Upload media to blob store (S3) asynchronously
+    ├── Write tweet to Tweet DB (Snowflake ID)
+    ├── Upload media to S3 (async)
     ├── Publish "TweetCreated" event to Kafka
     └── Return tweet_id to client
 
 Kafka consumer: Fan-out Service
     ├── Read author's follower list from Social Graph Service
-    ├── For each non-celebrity follower: ZADD feed:follower_id tweet_id timestamp
-    └── (Skip celebrities — they're handled at read time)
+    ├── For non-celebrity followers: ZADD feed:follower_id tweet_id timestamp
+    └── (Skip celebrity fans — handled at read time)
 ```
 
-### Timeline Read
+### Solution E — Snowflake ID (Time-Ordered Global IDs)
 
 ```
-GET /timeline?user_id=42&count=20
-    ↓
-Timeline Service
-    ├── ZREVRANGE feed:42 0 19 from Redis (pre-built feed)
-    ├── For each celebrity user_42 follows:
-    │   └── Fetch their recent tweets from Tweet Cache/DB
-    ├── Merge all tweet IDs, sort by timestamp, take top 20
-    ├── Hydrate tweets: GET tweet details for each tweet_id
-    │   (from Tweet cache or DB)
-    └── Return hydrated timeline
+64-bit ID layout:
+  [1 unused][41-bit timestamp ms][10-bit machine ID][12-bit sequence]
+
+  → 69 years of millisecond timestamps
+  → 1024 machines × 4096 IDs/machine/ms = 4M IDs/ms globally
+  → IDs are sortable by creation time without querying a DB
 ```
 
-### Tweet Hydration
+### Solution F — Tweet Storage and Hydration
 
-Separate fetching tweet IDs from fetching tweet content. Tweet IDs are tiny; content is larger.
-
-```
-Feed cache: [tweet_id_1, tweet_id_2, ...] (just IDs, tiny)
-Tweet Service: tweet_id → full tweet object (cached per tweet_id)
-```
-
-Caching tweet objects separately means the same tweet content isn't duplicated across every follower's feed in Redis.
-
-## Data Model
-
-### Tweet
-
-```sql
-CREATE TABLE tweets (
-    id          BIGINT PRIMARY KEY,   -- Snowflake ID (timestamp + worker + seq)
-    user_id     BIGINT NOT NULL,
-    content     VARCHAR(280),
-    media_url   TEXT,
-    in_reply_to BIGINT,               -- nullable, for reply threads
-    retweet_of  BIGINT,               -- nullable, for retweets
-    like_count  BIGINT DEFAULT 0,
-    reply_count BIGINT DEFAULT 0,
-    created_at  TIMESTAMP
-);
-
-CREATE INDEX idx_tweets_user_id_created ON tweets(user_id, created_at DESC);
-```
-
-### Social Graph
-
-```sql
-CREATE TABLE follows (
-    follower_id  BIGINT,
-    followee_id  BIGINT,
-    created_at   TIMESTAMP,
-    PRIMARY KEY (follower_id, followee_id)
-);
-
--- For "who follows user X" queries (fan-out reads):
-CREATE INDEX idx_follows_followee ON follows(followee_id, follower_id);
-```
-
-**At scale**: Social graph lives in a distributed graph store or in Cassandra (follower_id → set of followee_ids, followee_id → set of follower_ids).
-
-### Snowflake ID
-
-Twitter's globally unique, roughly time-ordered ID generator:
+Separate tweet IDs in feed caches from tweet content. Storing full tweet objects per follower wastes memory.
 
 ```
-64 bits total:
-  [1 bit unused][41 bits timestamp][10 bits machine ID][12 bits sequence]
-  
-  - ~69 years of timestamps (millisecond resolution)
-  - 1024 machines
-  - 4096 IDs per machine per millisecond
-  - Sortable by ID = sortable by creation time (approximately)
+Feed cache: [tweet_id_1, tweet_id_2, ...tweet_id_20]   (only IDs, 8 bytes each)
+Tweet Service: tweet_id → full tweet object             (cached per tweet_id once)
 ```
 
-IDs are sortable by time without querying a central DB.
+One tweet cached once in Tweet Cache serves all followers — no duplication.
 
-## Storage Architecture
+### Solution G — Storage Architecture
 
-```
-Service          Storage              Why
-───────────────────────────────────────────────────────
-Tweets           Cassandra            High write throughput; wide-column for timeline
-Social Graph     MySQL / Cassandra    Follower/following lists; read-heavy
-Feed Cache       Redis (sorted sets)  Pre-built timelines; O(1) reads
-Tweet Cache      Memcached / Redis    Hot tweet objects; no structure needed
-Media            S3 + CDN             Blob storage; global CDN delivery
-Search Index     Elasticsearch        Full-text search of tweets
-Notifications    Kafka + DB           Async fan-out for likes/mentions
-```
+| Service | Storage | Reason |
+|---------|---------|--------|
+| Tweets | Cassandra | High write throughput; partition by user_id |
+| Social Graph | MySQL / Cassandra | Follower/following lists; read-heavy |
+| Feed Cache | Redis (sorted sets) | Pre-built timelines; O(1) reads |
+| Tweet Cache | Memcached / Redis | Hot tweet objects; no structure needed |
+| Media | S3 + CDN | Blob storage; global delivery |
+| Search Index | Elasticsearch | Full-text search of tweets |
+| Trending | Kafka → Flink → Redis | Real-time 5-minute window aggregation |
 
-## Trending Topics
+---
 
-### Real-time Trending
-1. Stream all tweets through Kafka
-2. Extract hashtags and phrases
-3. Aggregate counts in 5-minute windows (Flink/Kafka Streams)
-4. Surface top-N by growth rate (not just count — "emerging" trends)
-5. Filter spam, adult content
+## 3. Trade-offs
 
-```
-Raw tweets → Kafka → NLP extraction → Aggregator → TopN → Trending API
-```
+| Approach | Pros | Cons |
+|----------|------|------|
+| Fan-out on write | O(1) timeline reads; low read latency | Write amplification; celebrity problem; storage cost |
+| Fan-out on read | No write amplification; no stale feeds | Read amplification; slow for high-following users |
+| Hybrid model | Balances write and read cost | Complex logic; celebrity threshold is arbitrary |
+| Snowflake ID | Time-ordered without central counter | Weak time ordering (not monotone across machines) |
+| Tweet ID in feed (not content) | Memory-efficient; tweet updates reflected everywhere | Extra hydration step per timeline load |
+| Cassandra for tweets | High write throughput; linear scale | Eventual consistency; no JOIN support |
 
-### Personalized Trending
-Filter trending to topics relevant to you:
-- Your followed topics
-- Location-based trends
-- Language-based trends
+**Write amplification math:**
+- 1 celebrity tweet × 100M followers = 100M Redis ZADD operations
+- At 100K ops/second per Redis node = ~17 minutes to fan out one tweet
+- With 1000 fan-out workers in parallel = ~6 seconds — still a spike
 
-## The Celebrity Problem in Detail
+**Read amplification math:**
+- User follows 1000 accounts
+- Fan-out on read = 1000 DB lookups per timeline load
+- At 300M DAU × 5 loads/day = 1.5T DB lookups/day — impossible without parallelism
 
-**Problem**: Taylor Swift tweets → 100M followers → 100M Redis ZADD operations at once → Redis overloaded
+---
 
-**Solutions**:
-1. **Batch fan-out**: Process celebrity fan-out in smaller batches with rate limiting
-2. **Skip fan-out entirely**: Fetch celebrity tweets at read time (hybrid model above)
-3. **Cached celebrity timelines**: Cache celebrity's own recent tweets separately; merge at read time
-4. **Shard fan-out workers**: Parallel fan-out across many workers
+## 4. Best Industrial Approach
 
-## Interview Tips
+**Twitter's actual architecture (as documented in their engineering blog):**
+- Uses the **hybrid model** — fan-out on write for regular users, fan-out on read for celebrities
+- Timelines pre-built as Redis sorted sets per user; tweet IDs only (not content)
+- **Flock** service manages social graph; partitioned by user_id
+- **Gizzard** (now deprecated) and later Cassandra for tweet storage
+- **Snowflake** for globally unique time-ordered IDs — open-sourced and widely adopted
+- Analytics and trending: Kafka + Heron (storm successor) for real-time stream processing
 
-- The fan-out question is the core of this design — know all three models cold.
-- Snowflake IDs solve the time-ordering problem without a central counter — mention this for any feed design.
-- Distinguish tweet storage from feed storage — the feed is just an ordered list of IDs; tweet content is stored separately.
-- Read amplification (fan-out on read) vs write amplification (fan-out on write) — the fundamental trade-off.
-- Sharding social graph: partition by user_id; all follow relationships for a user on the same shard (avoids cross-shard joins).
-- For any news feed design (Instagram, Facebook): the same fan-out trade-off applies.
+**Instagram's approach:**
+- Fan-out on write for all users initially
+- Switched to hybrid at scale when celebrity accounts caused write storms
+- Uses Cassandra for feed storage; PostgreSQL for user and follow data
+
+**Facebook's approach:**
+- Ranked feed (EdgeRank / ML ranking) — not purely chronological
+- Graph API for social connections
+- TAO (The Associations and Objects) as a distributed graph cache on top of MySQL
+
+**Production stack for a new system:**
+
+| Component | Tool | Why |
+|-----------|------|-----|
+| Tweet storage | Cassandra | Partition by user_id; 5800 writes/sec; linear scale |
+| Social graph | Redis + MySQL | In-memory for fan-out speed; MySQL for durability |
+| Feed cache | Redis Cluster (sorted sets) | O(1) pre-built timeline reads |
+| Tweet cache | Memcached | Pure cache; no structure needed |
+| Fan-out | Kafka + workers (horizontal) | Decouple tweet write from feed write; replay |
+| Time-ordered IDs | Snowflake / UUID v7 | Monotone within a shard; no central counter |
+| Trending | Kafka → Flink 5-min windows → Redis | Real-time aggregation; top-N by growth rate |
+| Media | S3 + CloudFront | CDN delivery; content-addressed URLs |
+| Search | Elasticsearch | Full-text; relevance scoring with engagement signals |
+
+**Scalability playbook:**
+1. Start with fan-out on write; add celebrity special-casing when the top-0.1% accounts cause >10% of write traffic
+2. Shard social graph by user_id — all follow relationships for a user on the same shard
+3. Fan-out workers are stateless and horizontally scalable — add workers during traffic spikes
+4. Never update `like_count` / `retweet_count` synchronously — batch aggregate via Redis INCR, flush periodically to Cassandra
+5. Inactive user timelines expire from Redis; rebuilt on next login (lazy fan-out on first access)

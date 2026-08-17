@@ -1,181 +1,118 @@
 # Caching
 
-## Why Cache?
+---
 
-Caching stores copies of frequently accessed data in fast storage (memory) to reduce latency and backend load. The core trade-off: **speed vs. consistency**.
+## 1. Problem
 
-```
-Without cache:  Client → App → Database (10–50ms per query)
-With cache:     Client → App → Cache    (< 1ms for cache hit)
-                                ↓ miss
-                            Database
-```
+Every database query or computation has a cost — latency, CPU, I/O. Without caching:
 
-**Key metric**: **Cache hit rate** = hits / (hits + misses). Aim for > 90% for effective caching.
+- **Repeated identical reads hammer the database** — a product page loaded 1M times runs 1M identical DB queries.
+- **Latency is bounded by the slowest component** — a 50ms DB round-trip dominates response time even when the app logic is 1ms.
+- **Database becomes the single chokepoint** — all traffic funnels through one system under full load.
+- **Expensive recomputation** — aggregations, report generation, recommendation scores recalculated on every request.
+- **Thundering herd on cold start** — all servers start cold after a deploy; every request misses cache and floods the DB simultaneously.
 
-## Cache Hit, Miss, and Eviction
+---
 
-- **Cache Hit**: Data found in cache. Serve directly — fast.
-- **Cache Miss**: Data not in cache. Fetch from source, optionally store in cache.
-- **Cache Eviction**: Removal of entries to make room for new ones (when cache is full).
-- **Cache Invalidation**: Deliberately removing or updating stale entries.
+## 2. Solutions
 
-## Eviction Policies
-
-### LRU (Least Recently Used) — Most Common
-Evict the entry that hasn't been accessed the longest.
-
-```
-Cache capacity: 3
-Access: A, B, C, D (evicts A), A (evicts B), E (evicts C)
-```
-Good for temporal locality — recently used items are likely to be used again.
-
-### LFU (Least Frequently Used)
-Evict the entry accessed the fewest times. Tracks access frequency.  
-Good for stable hot data; can keep stale popular items too long.
-
-### FIFO (First In, First Out)
-Evict in the order items were added. Simple, but ignores access patterns.
-
-### Random Replacement
-Evict a random entry. Surprisingly effective; no overhead of tracking.
-
-### TTL (Time To Live)
-Entries expire after a set time regardless of access patterns. Not an eviction policy per se, but pairs with any of the above.
-
-## Write Strategies
-
-### Write-Through
-Write to cache and database simultaneously. Every write goes to both.
-
-```
-Client → Cache (write) → Database (write)
-         Cache (read) ← Cache hit
-```
-
-**Pros**: Cache always consistent with DB  
-**Cons**: Write latency = DB latency; no write performance benefit
-
-### Write-Back (Write-Behind)
-Write only to cache; asynchronously flush to database later.
-
-```
-Client → Cache (write)
-                ↓ async
-            Database
-```
-
-**Pros**: Very fast writes  
-**Cons**: Risk of data loss if cache dies before flush; complexity
-
-### Write-Around
-Write directly to database, bypassing cache. Cache populated on read miss.
-
-```
-Client → Database (write)
-Client → Cache miss → Database (read) → Cache (populate)
-```
-
-**Pros**: Avoids caching write-heavy data that's rarely read  
-**Cons**: First read after write is always a miss
-
-## Cache Placement
-
-### Client-Side Cache
-Browser cache, mobile app cache. Reduces network calls entirely.  
-Controlled via HTTP headers: `Cache-Control`, `ETag`, `Last-Modified`.
-
-### CDN Cache
-Edge caches for static assets: images, JS, CSS, video. Reduces origin server load and user latency.
-
-### Application-Level Cache
-In-process (e.g., Guava Cache in Java, in-memory dict in Python) or remote (Redis, Memcached).
-
-### Database Cache
-Query result cache (MySQL Query Cache, PostgreSQL's shared buffers), buffer pool for hot pages.
-
-## Redis vs Memcached
-
-| Feature | Redis | Memcached |
-|---------|-------|-----------|
-| Data structures | Rich (strings, lists, sets, sorted sets, hashes, streams) | Simple key-value (strings only) |
-| Persistence | Yes (RDB snapshots, AOF log) | No |
-| Replication | Yes (master-replica) | No native support |
-| Clustering | Yes (Redis Cluster) | Client-side sharding |
-| Pub/Sub | Yes | No |
-| Lua scripting | Yes | No |
-| Multi-threading | Single-threaded (I/O on multiple threads in v6+) | Multi-threaded |
-| Use when | Rich data types, persistence needed, pub/sub | Simple caching, max throughput |
-
-## Cache Invalidation Strategies
-
-Phil Karlton: *"There are only two hard things in Computer Science: cache invalidation and naming things."*
-
-### TTL-Based
-Set expiry on every cached item. Simple; acceptable staleness depends on TTL.
-
-### Event-Driven Invalidation
-When data changes, publish an event. Cache listener invalidates or updates the entry.
-
-```
-DB write → "user:123 updated" event → Cache invalidate user:123
-```
-
-### Write-Through (as above)
-Update cache on every DB write. Keeps cache consistent.
-
-### Cache-Aside (Lazy Loading)
-Application code: check cache → miss → read DB → populate cache.
+### Solution A — Cache-Aside (Lazy Loading)
+Application code manages the cache explicitly: check cache → on miss, read from DB → populate cache.
 
 ```python
 def get_user(user_id):
     user = cache.get(f"user:{user_id}")
-    if user is None:
-        user = db.query("SELECT * FROM users WHERE id = ?", user_id)
+    if user is None:                             # cache miss
+        user = db.query("SELECT * FROM users WHERE id=?", user_id)
         cache.set(f"user:{user_id}", user, ttl=3600)
     return user
 ```
-Most common pattern. Cache only what's actually requested.
 
-## Problems and Solutions
+Only data that is actually requested gets cached. Cache starts empty and warms organically.
 
-### Cache Stampede (Thundering Herd)
-**Problem**: Cache entry expires; many concurrent requests all miss and hit DB simultaneously.
-
-**Solutions**:
-- **Mutex/Lock**: Only one request fetches from DB; others wait for cache to populate
-- **Probabilistic Early Expiration**: Start refreshing before TTL expires
-- **Stale-While-Revalidate**: Serve stale data while refreshing in background
-
-### Cache Penetration
-**Problem**: Requests for keys that don't exist in cache or DB (e.g., `user:-1`). Every request hits DB.
-
-**Solutions**:
-- Cache null results with a short TTL
-- **Bloom filter**: Probabilistic data structure to check if a key possibly exists before querying DB
-
-### Cache Avalanche
-**Problem**: Many cache entries expire at the same time → massive DB load spike.
-
-**Solutions**:
-- Add jitter to TTL values: `TTL = base_ttl + random(0, jitter)`
-- Pre-warm cache on startup
-- Circuit breaker on DB to shed load
-
-## Cache Hierarchy (Multi-Level)
+### Solution B — Write-Through
+Every write goes to cache AND database in the same operation. Cache is always consistent.
 
 ```
-L1: In-process cache (nanoseconds, tiny)
-L2: Redis / Memcached (< 1ms, medium size)
-L3: CDN (network hop, large, for static content)
-L4: Database (10–50ms, source of truth)
+Write → Cache (sync) → DB (sync) → Ack
+Read  → Cache hit → return (always fresh)
 ```
 
-## Interview Tips
+### Solution C — Write-Back (Write-Behind)
+Write only to cache; asynchronously flush to database later.
 
-- Always ask: what's the acceptable staleness? This determines your eviction/invalidation strategy.
-- Cache-aside is the most common pattern — describe it fluently.
-- Mention cache stampede proactively; it's a common failure mode that interviewers look for.
-- Redis sorted sets are used for leaderboards; Redis lists for job queues; Redis sets for unique visitors — know specific data structures.
-- For high-read, low-write scenarios: cache everything. For high-write scenarios: be careful about write-through overhead.
+```
+Write → Cache (sync, fast) → Ack immediately
+                    ↓ async
+                   DB (eventual)
+```
+
+### Solution D — Write-Around
+Write directly to DB, bypassing cache. Cache is populated only on subsequent reads.
+
+### Eviction Policies
+
+| Policy | Evicts | Best For |
+|--------|--------|---------|
+| LRU | Least recently accessed | Most workloads — temporal locality |
+| LFU | Least frequently accessed | Stable hot data that is accessed in bursts |
+| TTL | Entries past their expiry | Time-sensitive data (sessions, rate limits) |
+| Random | Random entry | Large caches where tracking overhead matters |
+
+### Handling Critical Failure Modes
+
+**Cache Stampede** — Many requests miss the same expired key simultaneously, all hitting DB.
+- Fix: Mutex lock (only one request fetches; others wait), or probabilistic early recomputation before TTL expires.
+
+**Cache Avalanche** — Mass expiry of many keys at the same time spikes DB load.
+- Fix: Add jitter to TTL: `ttl = base + random(0, spread)`.
+
+**Cache Penetration** — Requests for keys that don't exist in cache or DB (e.g., `user:-1`). Every request hits DB.
+- Fix: Cache null results with a short TTL, or use a Bloom filter as a gate.
+
+---
+
+## 3. Trade-offs
+
+| Strategy | Consistency | Write Speed | Complexity | Data Loss Risk |
+|----------|-------------|-------------|------------|----------------|
+| Cache-Aside | Eventual | Normal DB speed | Low | None (DB is source) |
+| Write-Through | Strong | Slower (two writes) | Low | None |
+| Write-Back | Eventual | Very fast | Medium | Yes (if cache crashes before flush) |
+| Write-Around | Eventual | Normal | Low | None (first read is always a miss) |
+
+**The fundamental tension:** Caching improves read performance but creates consistency risk. Every caching decision is really a decision about how much staleness is acceptable.
+
+| Redis | Memcached |
+|-------|-----------|
+| Rich data structures (lists, sorted sets, hashes, streams) | Strings only |
+| Persistence (RDB + AOF) | No persistence |
+| Clustering + replication built-in | Client-side sharding only |
+| Pub/Sub, Lua scripting | None |
+| Slightly more memory overhead | Slightly more memory-efficient |
+
+**Choose Redis** for almost everything new. Memcached only makes sense for pure high-throughput string caching on a very large existing fleet.
+
+---
+
+## 4. Best Industrial Approach
+
+**Cache-aside is the universal pattern.** Used by Netflix, Airbnb, Uber, and essentially every large-scale web system. It is simple, safe (DB is always authoritative), and lets the cache warm naturally.
+
+**Redis is the industrial-standard cache layer.** ElastiCache for Redis (AWS) or Memorystore (GCP) provide managed, clustered Redis with automatic failover.
+
+**Multi-layer caching in production:**
+```
+L1: In-process cache (Guava/Caffeine in Java, functools.lru_cache in Python)
+    → nanosecond lookup, tiny capacity, per-instance
+L2: Redis Cluster (ElastiCache)
+    → < 1ms lookup, gigabytes of capacity, shared across all app servers
+L3: CDN (CloudFront, Cloudflare)
+    → global edge cache for HTTP responses and static assets
+L4: Database read replicas
+    → buffer pool caches hot pages in memory
+```
+
+**Cache invalidation at scale:** Stripe and other fintechs use event-driven invalidation — when a DB record changes, an event triggers cache key deletion across all relevant cache keys. More reliable than TTL alone for financial data.
+
+**Snowflake pattern:** Keys include version or content hash for immutable caching with guaranteed freshness: `product:42:v7` — when product changes, bump version; old key expires naturally.

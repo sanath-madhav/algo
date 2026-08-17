@@ -1,91 +1,102 @@
 # DNS — Domain Name System
 
-## What It Does
+---
 
-DNS translates human-readable domain names (`www.example.com`) into IP addresses (`93.184.216.34`) that machines use to route traffic. It is a distributed, hierarchical, globally replicated system.
+## 1. Problem
 
-## DNS Resolution Process
+Machines communicate via IP addresses (e.g., `93.184.216.34`). Humans use domain names (`www.example.com`). The gap creates several hard problems:
 
-```
-Browser          Local DNS       Root NS       TLD NS (.com)    Authoritative NS
-  |                Resolver          |                |               |
-  |-- www.example.com? -->|          |                |               |
-  |                       |-- ? ---->|                |               |
-  |                       |<-- .com NS addr ---------|               |
-  |                       |-- ? ------------------>  |               |
-  |                       |<-- example.com NS -------|               |
-  |                       |-- ? ------------------------------------------->|
-  |                       |<-- 93.184.216.34 -------------------------------|
-  |<-- 93.184.216.34 -----|
-```
+- **Name resolution at scale:** Billions of devices must translate names to IPs. A single central lookup server would collapse immediately.
+- **Change propagation:** When a server's IP changes (new datacenter, failover), all clients need to update — without manual intervention.
+- **Geographic routing:** Users in Tokyo and New York hitting `google.com` should reach different servers — but DNS returns the same name.
+- **Resilience:** If name resolution fails, the entire internet appears broken to the user.
+- **TTL vs. freshness trade-off:** Caching accelerates resolution but delays updates.
 
-**Steps**:
-1. Browser checks its local cache → OS cache → hosts file
-2. If not found, query goes to the **Recursive Resolver** (usually your ISP's or a public one like 8.8.8.8)
-3. Resolver queries a **Root Name Server** — returns the address of the TLD name server (`.com`, `.org`, etc.)
-4. Resolver queries the **TLD Name Server** — returns the address of the authoritative name server
-5. Resolver queries the **Authoritative Name Server** — returns the actual IP
-6. Resolver caches the result and returns it to the client
+---
 
-## DNS Record Types
+## 2. Solutions
 
-| Record | Purpose | Example |
-|--------|---------|---------|
-| `A` | Domain → IPv4 address | `example.com → 93.184.216.34` |
-| `AAAA` | Domain → IPv6 address | `example.com → 2606:2800::1` |
-| `CNAME` | Alias → another domain | `www.example.com → example.com` |
-| `MX` | Mail server for domain | Priority + mail server hostname |
-| `TXT` | Arbitrary text (SPF, DKIM, verification) | `"v=spf1 include:..."` |
-| `NS` | Name servers for the domain | `ns1.example.com` |
-| `SOA` | Start of Authority — zone metadata | Serial, refresh, retry, expire |
-| `PTR` | Reverse lookup (IP → domain) | Used for spam filtering |
-| `SRV` | Service location (host + port) | `_http._tcp.example.com` |
+### Solution A — Hierarchical Distributed DNS
 
-## TTL (Time To Live)
-
-Each DNS record has a TTL in seconds. Resolvers cache the record for that duration before re-querying.
-
-- **Low TTL** (60s): Good for fast failover; bad for DNS server load and latency on every request.
-- **High TTL** (86400s = 1 day): Good for performance; bad for quick changes.
-
-**Best practice**: Lower TTL before planned changes (e.g., from 3600s to 60s several hours before migration), then raise it afterward.
-
-## DNS Caching Hierarchy
+DNS is a tree of servers, not one central database. Resolution is delegated down the tree.
 
 ```
-Browser cache  →  OS cache  →  Resolving Resolver cache  →  TLD NS cache  →  Authoritative NS
-(short TTL)        (short)        (respects TTL)
+Resolution chain for www.example.com:
+  1. Browser cache → OS cache → /etc/hosts
+  2. Recursive Resolver (ISP or 8.8.8.8)
+  3. Root Name Server → returns .com TLD NS address
+  4. TLD Name Server (.com) → returns example.com NS address
+  5. Authoritative NS for example.com → returns IP
+  6. Resolver caches result (for TTL duration) → returns to client
 ```
 
-## GeoDNS / Latency-Based Routing
+No single point of failure. Root servers are replicated globally (13 logical root servers, thousands of physical instances via Anycast).
 
-DNS can return different IPs based on the client's location. Used for:
-- Directing users to the nearest data center
-- Compliance (data residency requirements)
-- Disaster recovery failover
+### Solution B — Record Types for Different Use Cases
+
+| Record | Resolves | Example Use |
+|--------|---------|------------|
+| `A` | Domain → IPv4 | `example.com → 93.184.216.34` |
+| `AAAA` | Domain → IPv6 | Dual-stack servers |
+| `CNAME` | Alias → another domain | `www → example.com` (CDN aliasing) |
+| `MX` | Mail server for domain | Email routing |
+| `TXT` | Arbitrary text | SPF, DKIM, site verification |
+| `NS` | Which servers are authoritative | Delegation |
+| `SRV` | Service location (host + port) | Service discovery |
+
+### Solution C — TTL for Caching Control
+
+Every record has a TTL in seconds. Resolvers cache the answer for that duration.
+
+- **Low TTL (60s):** Changes propagate quickly. High resolver query load.
+- **High TTL (86400s = 1 day):** Fast cached responses. Changes take 24h to propagate everywhere.
+
+**Migration pattern:** Drop TTL to 60s hours before a planned change. After migration succeeds, raise TTL back to 3600s+.
+
+### Solution D — GeoDNS / Latency-Based Routing
+
+DNS returns different IPs based on the client resolver's location. The same name resolves to different endpoints globally.
 
 ```
-User in Europe → DNS returns EU server IP
-User in US     → DNS returns US server IP
+User in EU  → DNS returns Frankfurt IP
+User in US  → DNS returns Virginia IP
+User in Asia → DNS returns Singapore IP
 ```
 
-## DNS Load Balancing
+Used by AWS Route 53 (latency-based routing, geolocation routing), Cloudflare, Akamai.
 
-DNS can return multiple A records for the same domain. Clients typically use the first one returned, but resolvers may rotate them (round-robin DNS). This is a coarse form of load balancing — no health checking, no session affinity.
+### Solution E — DNS Failover
 
-## DNS Failover
+Combine health checks with DNS automation: monitor primary; on failure, update DNS record to point to backup. Requires low TTL (60s) to be useful.
 
-Combine low TTL with health checks:
-1. Monitor primary server
-2. On failure, update DNS record to point to backup
-3. Wait for TTL to expire so clients pick up new record
+---
 
-**Limitation**: TTL must expire before clients see the change. For faster failover, use Anycast or a smart load balancer instead.
+## 3. Trade-offs
 
-## Interview Tips
+| Decision | Faster | Slower | Risk |
+|----------|--------|--------|------|
+| Low TTL | Failover speed | Every lookup hits resolver | High resolver load |
+| High TTL | Most lookups served from cache | Slow change propagation | Stale records during incidents |
+| GeoDNS | Users routed to nearest region | Complexity in DNS config | Client resolver location ≠ user location (VPN, NAT) |
+| DNS failover | No app-level change needed | TTL delay makes it slow | Not suitable for < 1-minute failover |
 
-- DNS is always the starting point of any request — mention it when walking through "what happens when you type a URL."
-- TTL is a key lever for reliability vs. performance. In a migration or DR scenario, reducing TTL is step one.
-- GeoDNS is a simple way to achieve multi-region routing without complex application-level logic.
-- DNS is eventually consistent by design — don't use it for sub-minute failover.
-- Negative caching (NXDOMAIN) also has a TTL — failed lookups are cached too.
+**Fundamental limit:** DNS is eventually consistent. It is unsuitable for sub-minute failover or session-level routing decisions. Use a load balancer or service mesh for that.
+
+---
+
+## 4. Best Industrial Approach
+
+**AWS Route 53** is the dominant cloud-native DNS:
+- Latency-based routing (routes to lowest-latency AWS region)
+- Health-check-based failover (automatic failover within minutes)
+- Geolocation and geoproximity routing
+- Alias records (for AWS resources — no extra DNS lookup)
+
+**Cloudflare DNS** (1.1.1.1 public resolver): fastest public DNS globally; also provides authoritative DNS with DDoS protection and Anycast routing.
+
+**Production multi-region DNS pattern:**
+1. Route 53 with latency-based routing per region
+2. Low TTL (60s) on failover-critical records
+3. Health checks on all endpoints — Route 53 removes unhealthy targets automatically
+4. `CNAME` to CloudFront/CDN distributions for static content (zero-downtime swaps)
+5. Separate DNS records for internal service discovery (use Consul or Kubernetes DNS internally, not public DNS)

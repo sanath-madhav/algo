@@ -1,159 +1,119 @@
 # Database Scaling
 
-## The Problem
+---
 
-A single database server has finite CPU, RAM, disk I/O, and network bandwidth. As traffic grows, you hit walls — first on reads, then on writes. Each wall requires a different solution.
+## 1. Problem
 
-## Vertical Scaling (Scale Up)
+A single database server hits physical limits as traffic grows — in a predictable, sequential order:
 
-Add more resources to the existing machine: more CPU, RAM, faster SSDs.
+- **Read bottleneck (first):** More users → more concurrent reads → DB CPU and I/O maxed out. Writes are fine; reads are the problem.
+- **Write bottleneck (later):** Write throughput exceeds what one primary can handle. Backlog grows; write latency spikes.
+- **Storage limit:** Dataset grows beyond one machine's disk.
+- **Memory pressure:** Working set (hot data) no longer fits in DB buffer pool → cache miss rate rises → I/O spikes.
+- **Cross-table JOINs at scale:** Queries that were fast on 10M rows become slow on 1B rows even with indexes.
+- **Replication lag amplification:** One slow replica makes reads inconsistent; one network blip creates a replication backlog.
 
-**Ceiling**: Limited by the largest available machine. Expensive, requires downtime, single point of failure.
+---
 
-**When to use**: As the first step; often the cheapest and lowest-risk for moderate growth.
+## 2. Solutions
 
-## Horizontal Read Scaling: Read Replicas
+### Solution A — Vertical Scaling (Scale Up)
+Add more CPU, RAM, faster NVMe SSDs to the existing machine. No code changes.
 
-Add read-only replicas that receive a continuous replication stream from the primary (writer).
+- Ceiling: Largest available cloud instance (e.g., `db.r6g.16xlarge` on AWS = 512GB RAM).
+- Cost escalates non-linearly. One machine = one SPOF.
 
-```
-Writes ──> Primary (Master)
-                │
-                ├──replicate──> Replica 1 (Read)
-                ├──replicate──> Replica 2 (Read)
-                └──replicate──> Replica 3 (Read)
+### Solution B — Read Replicas
 
-Reads ──> Replica 1 | 2 | 3 (round-robin or random)
-```
-
-**Replication types**:
-- **Synchronous**: Primary waits for replica to confirm write before acknowledging client. Strong consistency; higher write latency.
-- **Asynchronous**: Primary acknowledges immediately; replica catches up later. Lower latency; replication lag risk.
-
-**Replication lag**: Replica may be milliseconds (or more under load) behind primary. Read-your-own-writes consistency requires routing fresh reads to primary or handling lag explicitly.
-
-### Master-Slave vs Master-Master (Active-Active)
-
-| | Master-Slave | Master-Master |
-|-|-------------|--------------|
-| Writes | Primary only | Both nodes |
-| Reads | Any node | Both nodes |
-| Conflict resolution | None needed | Required (complex) |
-| Use case | Read-heavy workloads | Multi-region writes |
-
-## Horizontal Write Scaling: Sharding (Partitioning)
-
-Split the dataset across multiple database servers (shards). Each shard owns a subset of the data.
+Primary handles all writes and replicates to one or more read-only replicas. Application routes read queries to replicas.
 
 ```
-Shard 1: user_id 1–1M        Shard 2: user_id 1M–2M      Shard 3: user_id 2M–3M
- ┌──────────┐                  ┌──────────┐                 ┌──────────┐
- │ DB Node 1│                  │ DB Node 2│                 │ DB Node 3│
- └──────────┘                  └──────────┘                 └──────────┘
+All writes  → Primary
+Read queries → Replica 1 | Replica 2 | Replica 3 (round-robin or random)
 ```
 
-Each shard can have its own read replicas.
+**Replication types:**
 
-### Sharding Strategies
+| Type | Primary Acks Write When | Lag | Risk |
+|------|------------------------|-----|------|
+| Synchronous | Replica confirms | ~0 | Higher write latency |
+| Asynchronous | Immediately | Milliseconds to seconds | Replica serves stale data |
+| Semi-synchronous | At least one replica confirms | ~0 | One replica required |
 
-#### Range-Based Sharding
-Partition by value range of a key (e.g., user_id, date).
+**Replication lag** is the critical operational issue. Reads immediately after writes may return stale data. Handle by:
+- Routing reads-after-writes to the primary for a grace period
+- Using monotonic read guarantees (route each user's reads to the same replica)
+- Accepting eventual consistency where it's safe (read-heavy analytics)
 
-```
-Shard 1: user_id [1, 1,000,000)
-Shard 2: user_id [1,000,000, 2,000,000)
-Shard 3: user_id [2,000,000, ...)
-```
+### Solution C — Sharding (Horizontal Partitioning)
 
-**Pros**: Simple; supports range queries on the shard key  
-**Cons**: Hotspot risk — new users all go to the latest shard; time-based sharding hits the current shard hardest
+Split data across multiple primary databases (shards). Each shard owns a subset of keys and has its own replicas.
 
-#### Hash-Based Sharding
-Hash the shard key; assign to shard by `hash(key) % num_shards`.
+**Sharding Strategies:**
 
-```
-shard = hash(user_id) % 3
-user_id=42  → hash→ 1234 → shard 2
-user_id=43  → hash→ 5678 → shard 0
-```
+| Strategy | How | Pros | Cons |
+|----------|-----|------|------|
+| Hash-based | `shard = hash(user_id) % N` | Even distribution; no hotspots | Range queries span all shards; hard resharding |
+| Range-based | User IDs 1–1M on shard 1, 1M–2M on shard 2 | Supports range queries on shard key | New-data hotspot (all new users hit last shard) |
+| Directory-based | Lookup table maps key → shard | Flexible; easy rebalance | Lookup table is SPOF and bottleneck |
+| Geo-based | EU users on EU shards, US on US shards | Data residency; lower latency | Uneven growth across regions |
 
-**Pros**: Even distribution; no hotspots  
-**Cons**: Range queries span all shards; resharding requires moving data (mitigated by consistent hashing)
+### Solution D — Federation (Functional Partitioning)
 
-#### Directory-Based Sharding
-A lookup table (directory service) maps keys to shards.
-
-```
-Directory: { user_id → shard_id }
-```
-
-**Pros**: Flexible; easy to rebalance by updating the directory  
-**Cons**: Directory is itself a scaling bottleneck and single point of failure
-
-#### Geo-Based Sharding
-Shard by geographic region. Users in EU on EU shard; users in US on US shard.
-
-**Pros**: Data residency compliance; lower latency for regional queries  
-**Cons**: Cross-region operations are complex; uneven growth across regions
-
-### The Hotspot Problem
-
-A hotspot occurs when one shard receives disproportionate traffic (e.g., a celebrity's user_id hits one shard for every follower lookup).
-
-**Solutions**:
-- Add random suffix to hot keys to spread across shards: `user:celeb_42:1`, `user:celeb_42:2`, ...
-- Use consistent hashing with virtual nodes for even distribution
-- Separate the hot entity into a dedicated shard with more replicas
-
-### Cross-Shard Queries
-
-Queries that span multiple shards are expensive — you must query all shards and merge results (scatter-gather).
+Split different tables to different database clusters based on functionality, not rows.
 
 ```
-SELECT * FROM orders WHERE status = 'pending'
-→ Query Shard 1 || Query Shard 2 || Query Shard 3
-→ Merge + sort results
+User DB cluster   → users, sessions, preferences
+Order DB cluster  → orders, payments, invoices
+Product DB cluster → products, inventory, categories
 ```
 
-**Solutions**:
-- Design schema so most queries target a single shard (align shard key with query patterns)
-- Denormalize: store aggregates per shard, merge at application layer
-- Use a separate OLAP database (BigQuery, Redshift, Snowflake) for analytics queries
+### Solution E — Connection Pooling
 
-### Resharding
-
-Adding shards after the fact (when you run out of capacity) requires moving data between shards — a complex, live migration.
-
-**Consistent hashing** (see dedicated file) minimizes data movement when resharding: only `1/n` of data moves when adding a new node.
-
-## Federation (Functional Partitioning)
-
-Split different tables/features to different database clusters, not different shards of the same table.
+Database connections are expensive (~1MB RAM each; slow to create). Pool maintains open connections and reuses them.
 
 ```
-User DB cluster       Order DB cluster      Product DB cluster
-  users table            orders table          products table
-  sessions table         payments table        inventory table
+1000 app servers × 10 connections each = 10,000 DB connections (too many)
+→ PgBouncer sits between app and DB
+1000 app servers → PgBouncer → DB (100 real connections, multiplexed)
 ```
 
-**Pros**: Each cluster can be scaled independently; fault isolation  
-**Cons**: Joins across clusters require application-level merging; eventual consistency between clusters
+---
 
-## Connection Pooling at Scale
+## 3. Trade-offs
 
-Each app server maintains database connections. Without pooling, you overwhelm the DB with connections.
+| Solution | Solves | Doesn't Solve | New Problem Introduced |
+|----------|--------|--------------|----------------------|
+| Vertical scaling | Read + write bottleneck | Capacity ceiling, SPOF | Cost, downtime during upgrade |
+| Read replicas | Read bottleneck | Write bottleneck | Replication lag, consistency |
+| Sharding | Write + storage limits | Cross-shard queries | Distributed transactions, resharding complexity |
+| Federation | Team/domain isolation | Hot table within a domain | Cross-domain joins need app-layer merge |
+| Connection pooling | Connection exhaustion | Query performance | Pooler is a new dependency |
 
-```
-1000 app servers × 10 connections each = 10,000 DB connections
-→ Use PgBouncer / ProxySQL as a connection pool proxy
+**Sharding anti-patterns:**
+- **Choosing wrong shard key:** Key with low cardinality (e.g., status = active/inactive) creates hot shards.
+- **Cross-shard JOIN:** Forces scatter-gather across all shards — O(shards) network calls.
+- **Distributed transactions across shards:** No ACID — use Saga pattern instead.
 
-1000 app servers → PgBouncer (few thousand logical connections) → DB (100 real connections)
-```
+---
 
-## Interview Tips
+## 4. Best Industrial Approach
 
-- Always lead with: "First, vertical scaling. Then read replicas for read-heavy load. Then sharding if write capacity is the bottleneck."
-- Mention the shard key selection is critical — it determines query efficiency, distribution evenness, and hotspot risk.
-- Cross-shard queries are the #1 operational pain of sharding — design your shard key to avoid them.
-- Replication lag is a real problem: in your design, always say which reads can tolerate lag and which need primary consistency.
-- For NoSQL (Cassandra, DynamoDB), sharding is automatic and built into the architecture — mention this when those databases come up.
+**Scaling ladder (apply in order, stop when solved):**
+1. Add read replicas → solves 80% of read-heavy bottlenecks
+2. Add connection pooler (PgBouncer/ProxySQL) → trivially fixes connection exhaustion
+3. Add caching layer (Redis) in front of DB → eliminates repeated reads
+4. Vertical scale → buy time before architectural changes
+5. Federation → clean separation by domain
+6. Shard → last resort; accept the operational complexity
+
+**AWS Aurora** — the industrial default for relational workloads at scale:
+- Aurora global database: primary in one region, read replicas in 5 others with ~1s replication lag
+- Aurora Serverless v2: automatically scales capacity; eliminates capacity planning
+- Aurora PostgreSQL compatible: drop-in replacement, 3× throughput of standard PostgreSQL on same hardware
+
+**Vitess** (used by YouTube, Slack, GitHub): open-source sharding middleware for MySQL that makes sharding transparent to the application. Handles resharding, query routing, and connection pooling.
+
+**Citus** (PostgreSQL extension): transparent sharding of PostgreSQL. Supports distributed SQL including cross-shard queries and distributed transactions. Used by Microsoft Azure for distributed PostgreSQL.
+
+**The shard key rule:** Choose the key whose natural access pattern keeps queries within a single shard. For a multi-tenant SaaS: `tenant_id`. For a social app: `user_id`. For an e-commerce: `order_id`. The shard key is essentially permanent — choose carefully.

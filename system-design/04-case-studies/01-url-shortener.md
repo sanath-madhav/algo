@@ -1,134 +1,101 @@
-# Case Study: Design a URL Shortener (like bit.ly)
+# URL Shortener (like bit.ly)
 
-## Step 1: Requirements Clarification
+---
 
-### Functional Requirements
-- Given a long URL, generate a short URL (e.g., `https://short.ly/abc123`)
-- Redirect short URL to original long URL
-- Custom aliases (optional): user can specify the short code
-- Link expiry (optional): short URLs expire after a configured period
-- Analytics: click count, referrer, geography (optional)
+## 1. Problem
 
-### Non-Functional Requirements
-- **High availability**: Service must be up 99.99%
-- **Low latency**: Redirection < 10ms (users are waiting on every redirect)
-- **High read throughput**: Reads >> Writes (100:1 ratio typical)
-- **Durability**: Short URLs must not be lost
-- **Scale**: 100M URLs shortened per day; 10B redirects per day
+Building a URL shortener at scale surfaces several hard problems:
 
-## Step 2: Capacity Estimation
+- **Short code uniqueness at scale:** Generating billions of non-colliding short codes without a central bottleneck is non-trivial. Hash-based approaches produce collisions; sequential IDs are predictable and reveal usage volume.
+- **Redirect latency is user-visible:** Every click on a short URL is a blocking redirect. A 500ms redirect feels broken. At 116,000 redirects/second, serving from a database is impossible.
+- **Write/read ratio mismatch:** Reads outnumber writes 100:1. Optimizing for writes hurts reads and vice versa. The two paths must be separated.
+- **Analytics without slowing the redirect:** Recording click events (referrer, geography, device) synchronously on each redirect would add hundreds of milliseconds to the critical path.
+- **Expiry and cleanup at scale:** Hundreds of millions of URLs with optional expiry dates require efficient cleanup — neither full table scans nor per-row checks work at this scale.
+- **Global availability:** Users in Tokyo clicking a link shortened in New York should not feel a 200ms RTT. GeoDNS and regional replication are required.
+- **Capacity is large:** 100M new URLs/day × 200 bytes × 5 years = 36 TB of data. Storage and DB sharding must be planned.
 
-### Write (URL shortening)
-- 100M new URLs/day = ~1,160 writes/second
-- Average long URL size: 100 bytes
-- Storage per URL: 100 bytes (long URL) + 10 bytes (short code) + metadata ≈ 200 bytes
-- Daily storage: 100M × 200 bytes = 20 GB/day
-- 5 years: 20 GB × 365 × 5 = **36 TB**
+---
 
-### Read (Redirects)
-- 100:1 read:write ratio → 10B redirects/day
-- 10B / 86,400s = **~116,000 requests/second** peak
-- Cache 20% of most popular URLs → 80% of traffic served from cache
-- Cache size: 10B × 20% × 200 bytes = **400 GB/day** (fit top URLs in memory)
+## 2. Solutions
 
-## Step 3: API Design
+### Solution A — Short Code Generation
 
-```
-POST /api/shorten
-Request:  { "long_url": "https://...", "custom_alias": "mylink", "expires_in": 86400 }
-Response: { "short_url": "https://short.ly/abc123", "expires_at": "..." }
+**Option 1: Base62 Encoding of Auto-Increment ID**
 
-GET /{short_code}
-Response: 302 Redirect → long URL
-          (or 301 if permanent — but 302 allows analytics per-request)
-
-GET /api/analytics/{short_code}
-Response: { "clicks": 1234, "unique_visitors": 890, "top_countries": [...] }
-
-DELETE /api/links/{short_code}
-Response: 204 No Content
-```
-
-**301 vs 302 Redirect**:
-- `301 Permanent`: Browser caches redirect; future clicks skip the shortener. Lower server load; no analytics.
-- `302 Temporary`: Browser always hits the shortener. Full analytics; higher load.
-- Choose **302** if analytics matter (most cases).
-
-## Step 4: Short Code Generation
-
-### Option 1: Base62 Encoding of Auto-Increment ID
-
-Use auto-incrementing database ID. Encode in base62 (`[0-9a-zA-Z]`).
+Encode the database's auto-incrementing ID in base62 (`[0-9a-zA-Z]`).
 
 ```
 ID = 12345678
-Base62(12345678) = "5QLR5"  → 5 characters
+Base62(12345678) = "5QLR5"  →  5 characters
+62⁶ = 56 billion unique codes with 6 characters
 ```
 
-6 characters of base62 = 62⁶ = **56 billion** unique codes. Enough.
+Pros: Simple, no collision, sequential DB queries possible.  
+Cons: Predictable/guessable, reveals usage volume, auto-increment creates a write bottleneck at scale.
 
-**Pros**: Simple; no collision; sequential (can range query)  
-**Cons**: Predictable/guessable URLs; auto-increment bottleneck at scale; reveals usage volume
+**Option 2: Hash-Based (MD5/SHA1 truncated)**
 
-### Option 2: Hash-Based (MD5/SHA1, truncated)
-
-Hash the long URL. Take first 7 characters of base62-encoded hash.
+Hash the long URL, take the first 7 base62 characters.
 
 ```
 MD5("https://example.com/very/long/url") → "1a2b3c4d..."
 base62(1a2b3c4d) → "7xKpQ3R"
 ```
 
-**Collision handling**: If the generated code exists (different URL), append counter and re-hash.
+Collision handling: if code exists for a different URL, append a counter and re-hash.  
+Pros: Same URL always yields same code (deduplication).  
+Cons: Collision handling adds complexity, hash computation per request.
 
-**Pros**: Not predictable; same long URL always gives same short code (deduplication)  
-**Cons**: Collision handling adds complexity; longer hash computation
+**Option 3: Pre-generated Key Pool (Recommended)**
 
-### Option 3: Pre-generated Key Pool (Recommended at Scale)
-
-**Key Generation Service (KGS)**: Offline process pre-generates random unique 6-char codes and stores them in a "keys_available" table. When a URL is shortened, atomically move a key from "available" to "used."
+A Key Generation Service (KGS) pre-generates random unique 6-char codes offline and stores them in a `keys_available` table. URL shortening atomically moves a key from available to used.
 
 ```
 keys_available: [abc123, xyz789, p3q7r2, ...]
-keys_used:      {abc123: "https://...", xyz789: "https://..."}
+keys_used:      { abc123 → "https://long.url/..." }
 ```
 
-**Pros**: No collision; fast; no computation at request time; keys are random  
-**Cons**: KGS is another service to maintain; need to pre-generate keys
+KGS instances each hold a batch of 1000 keys in memory. If a KGS crashes, that batch is lost — acceptable given 56B total keys.
 
-**KGS is stateless**: Multiple KGS instances can each hold a batch of keys in memory (e.g., 1000 keys). If KGS crashes, that batch is lost — acceptable (56B keys, losing 1000 is fine).
-
-## Step 5: System Architecture
+### Solution B — System Architecture
 
 ```
-                    ┌─────────────────────────────────────┐
-Client ──────────> │         Load Balancer (L7)           │
-                    └──────────────┬──────────────────────┘
-                                   │
-              ┌────────────────────┼────────────────────┐
-              ↓                    ↓                    ↓
-         Write Path           Read Path             Analytics
-         (Shortening)         (Redirect)
-              │                    │                    │
-    ┌─────────▼──────────┐  ┌──────▼───────┐  ┌───────▼────────┐
-    │   URL Service      │  │ Redis Cache  │  │ Analytics Svc  │
-    │  (validates URL,   │  │ (short→long) │  │ (async via     │
-    │   gets key from    │  └──────┬───────┘  │  Kafka)        │
-    │   KGS, stores)     │         │ miss      └────────────────┘
-    └──────────┬─────────┘  ┌──────▼───────┐
-               │             │  DB Cluster  │
-               └────────────>│ (PostgreSQL) │
-                              └──────────────┘
-
-  KGS (Key Gen Service):
-    Pre-generates base62 keys → stores in keys_available table
-    URL Service requests a key batch → atomically marks as used
+Client ──────────> Load Balancer (L7)
+                        │
+         ┌──────────────┼──────────────┐
+         ↓              ↓              ↓
+    Write Path      Read Path      Analytics
+   (Shortening)    (Redirect)
+         │              │
+  ┌──────▼──────┐  ┌────▼──────┐  ┌──────────────┐
+  │ URL Service │  │   Redis   │  │ Analytics Svc│
+  │(gets key    │  │  Cache    │  │(async, Kafka)│
+  │  from KGS,  │  └────┬──────┘  └──────────────┘
+  │  stores URL)│       │ miss
+  └──────┬──────┘  ┌────▼──────┐
+         └─────────> DB Cluster │
+                    │(PostgreSQL│
+                    └───────────┘
 ```
 
-## Step 6: Database Schema
+### Solution C — Redirect Flow (Critical Path)
+
+```
+1. Client: GET /abc123
+2. Load Balancer → URL Read Service
+3. Check Redis cache for key "abc123"
+4a. HIT:  return 302 immediately  (<10ms)
+4b. MISS: query DB, return 302, populate cache async, publish event to Kafka
+5. Kafka → Analytics Service increments counts async
+```
+
+**301 vs 302:**
+- `301 Permanent` — browser caches redirect; future clicks skip shortener. No analytics.
+- `302 Temporary` — browser always hits shortener. Full per-click analytics. **Use 302 when analytics matter.**
+
+### Solution D — Database Schema
 
 ```sql
--- Main URL table
 CREATE TABLE urls (
     short_code   VARCHAR(8) PRIMARY KEY,
     long_url     TEXT NOT NULL,
@@ -138,60 +105,73 @@ CREATE TABLE urls (
     click_count  BIGINT DEFAULT 0
 );
 
-CREATE INDEX idx_urls_user_id ON urls(user_id);
 CREATE INDEX idx_urls_expires_at ON urls(expires_at);
 
--- Pre-generated keys (used by KGS)
 CREATE TABLE key_pool (
     short_code   VARCHAR(8) PRIMARY KEY,
     used         BOOLEAN DEFAULT FALSE
 );
 ```
 
-## Step 7: Redirect Flow (Critical Path)
+### Solution E — Analytics (Async)
+
+Never increment `click_count` synchronously on the redirect path — it's a write to a hot row at 116K RPS.
 
 ```
-1. Client: GET /abc123
-2. Load Balancer → URL Read Service
-3. URL Read Service: check Redis cache for key "abc123"
-4a. Cache HIT: return 302 to long URL immediately
-4b. Cache MISS: query DB for short_code="abc123"
-    → Return 302; asynchronously populate cache; async increment click count
-5. Publish analytics event to Kafka (non-blocking)
+On redirect: publish event to Kafka (non-blocking, < 1ms)
+Kafka consumer: aggregate counts in stream processor (Flink)
+Every 60s: flush batch counts to DB / ClickHouse
 ```
 
-**Target latency**: < 10ms (cache hit), < 50ms (cache miss)
+### Solution F — Expiry Cleanup
 
-## Step 8: Scaling Considerations
+Two strategies:
+- **Lazy deletion:** Check `expires_at` at redirect time; return 404 if expired. Zero background load; stale rows persist.
+- **Batch cleanup:** Background job runs `DELETE FROM urls WHERE expires_at < NOW()` in small batches (avoid table lock).
 
-### Read Scaling
-- Redis cluster caches 80% of traffic (hot URLs)
-- Read replicas for DB (eventual consistency acceptable for reads)
-- CDN can cache redirects at edge (use 301 for truly permanent links)
+---
 
-### Write Scaling
-- URL shortening is infrequent (1,160/s) — single primary DB handles this
-- KGS pre-generates keys offline — no latency at write time
+## 3. Trade-offs
 
-### Analytics
-- Async: publish to Kafka on each redirect
-- Stream processor (Flink, Kafka Streams) aggregates counts
-- Write aggregated stats to analytical DB (ClickHouse, BigQuery)
-- Don't increment click_count synchronously — it's a write to a hot row
+| Approach | Benefit | Risk |
+|----------|---------|------|
+| Base62 auto-increment ID | Simple, no collision | Predictable URLs; sequential write bottleneck |
+| Hash-based generation | Deduplication of same URL | Collision handling complexity; hash overhead |
+| Pre-generated key pool (KGS) | Random, collision-free, fast | Extra service to maintain; small key loss on crash |
+| 302 redirect | Per-click analytics | Every redirect hits server; higher load |
+| 301 redirect | Browser caches; zero repeat load | No analytics after first click |
+| Sync click_count increment | Immediate consistency | Write to hot row; DB bottleneck at 116K RPS |
+| Async Kafka analytics | Non-blocking redirect path | Eventual consistency; small count lag |
+| Lazy expiry | Zero background load | Expired keys linger in DB |
+| Batch delete expiry | Clean DB | Background job competes with live traffic |
 
-### Expiry Cleanup
-- Background job: `DELETE FROM urls WHERE expires_at < NOW()` (batch)
-- Or: lazy deletion — check `expires_at` at redirect time; return 404 if expired
+**Capacity math:**
+- Writes: 100M/day = 1,160 writes/second
+- Reads: 10B redirects/day = 116,000 requests/second
+- Storage: 100M × 200 bytes × 365 × 5 = **36 TB** over 5 years
+- Cache: Top 20% URLs handle 80% of traffic → 400 GB Redis covers peak load
 
-### Global Deployment
-- Deploy in multiple regions; use GeoDNS to route to nearest region
-- Replicate URL DB across regions (active-active with conflict resolution, or active-passive)
-- Use consistent short codes globally (no region-specific codes)
+---
 
-## Interview Tips
+## 4. Best Industrial Approach
 
-- Start by asking: "Is custom alias required? Is analytics required?" These change the design significantly.
-- The 302 vs 301 question always comes up — have a clear answer.
-- Mention the KGS pre-generation approach as a cleaner alternative to hash-based generation.
-- Analytics must be async — never slow down the redirect path for analytics writes.
-- Capacity estimation numbers (116K RPS, 36TB) show you can do back-of-envelope math.
+**bit.ly** — the canonical URL shortener. Uses a combination of pre-generated keys and Redis for sub-10ms redirects. Stores click events in a dedicated analytics pipeline separate from the redirect path.
+
+**Production stack:**
+
+| Component | Tool | Why |
+|-----------|------|-----|
+| Key generation | Pre-generated pool (KGS) | Collision-free, random, no write-time computation |
+| Redirect cache | Redis Cluster | Sub-millisecond lookups; handles 100K+ RPS |
+| Primary database | PostgreSQL (sharded by short_code hash) | Durable, consistent, ACID for writes |
+| Analytics pipeline | Kafka + Flink + ClickHouse | Async ingestion, real-time aggregation, OLAP queries |
+| CDN | CloudFront / Fastly | Cache permanent redirects at edge (301s only) |
+| Global routing | GeoDNS (Route 53 latency-based) | Route Tokyo users to Tokyo PoP |
+| Expiry cleanup | Partitioned deletes (range by expires_at) | Avoid full-table scan; drop expired partitions |
+
+**Scalability playbook:**
+1. Cache handles 80%+ of reads — size Redis accordingly (400 GB for top URLs)
+2. DB shards by short_code hash — even write distribution across shards
+3. KGS pre-generates 500M+ keys offline; vended to URL services in 1000-key batches
+4. Analytics is a completely separate write path — redirect latency is never sacrificed for counting clicks
+5. Deploy in 3+ regions; replicate DB with active-passive; use 302 for analytics, 301 only for "permanent" branded links

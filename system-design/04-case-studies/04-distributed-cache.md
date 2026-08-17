@@ -1,245 +1,218 @@
-# Case Study: Design a Distributed Cache (like Redis)
+# Distributed Cache (like Redis)
 
-## Requirements
+---
 
-### Functional
-- `set(key, value, ttl?)` — store a key-value pair with optional expiry
-- `get(key)` → value or null — retrieve value
-- `delete(key)` — remove a key
-- Support for richer data structures: lists, sets, sorted sets, hash maps
-- TTL-based expiry: automatically remove keys after configured time
-- Pub/Sub: publish messages to channels; subscribe to channels
-- Persistence options: survive restarts
+## 1. Problem
 
-### Non-Functional
-- < 1ms latency for get/set operations
-- High availability: survive node failures without data loss
-- Horizontal scalability: add nodes to increase capacity
-- Millions of operations per second throughput
+Application databases cannot serve every request at sub-millisecond latency. Without a caching layer, distributed systems at scale hit fundamental walls:
 
-## Core Data Structures
+- **Database read throughput:** A single PostgreSQL instance handles ~10,000–50,000 reads/second. At millions of RPS, every request hitting the DB is impossible. The DB becomes the bottleneck for the entire system.
+- **DB latency is too high:** A DB query involves disk I/O, query parsing, and network round-trip — typically 1–10ms. For user-facing requests requiring < 1ms response, this is 10–100× too slow.
+- **Repeated computation:** Session lookups, user profile fetches, feed counts — the same data is fetched thousands of times per second. Without caching, the DB re-executes the same queries in a tight loop.
+- **Hot keys / hotspot data:** Popular content (trending articles, viral posts) is read millions of times per minute. A single DB row becomes a hotspot that no amount of replication resolves.
+- **Horizontal scaling without state sharing:** Stateless app servers need a shared place to store session data, rate limit counters, and distributed locks. Individual server memory cannot be shared.
+- **Memory is finite, keys can be unbounded:** A cache that accepts unlimited keys will exhaust memory and crash. Eviction policy is not optional — it determines which data stays warm and which gets ejected.
+- **Durability vs performance tension:** A pure in-memory cache loses all data on restart. A fully durable cache that flushes every write to disk is too slow. The trade-off between durability, latency, and data loss must be explicit.
+- **Single-node capacity limit:** One cache node has bounded memory. Horizontally scaling a cache means distributing keys across nodes without requiring a central lookup — consistent hashing or a slot-based scheme is required.
 
-### In-Memory Hash Table
+---
 
-The foundation: a hash table mapping string keys to values.
+## 2. Solutions
+
+### Solution A — Core In-Memory Data Structures
+
+The cache is a hash table mapping string keys to values. Redis extends this with richer types that avoid client-side aggregation:
 
 ```
-hash_table: {
-  "user:42": { name: "Alice", email: "alice@..." },   // String (JSON)
-  "session:abc": "user_42",                            // String
-  "counter:page_views": "100342",                      // String (integer as string)
-  "cart:42": ["item1", "item2", "item3"],               // List
-  "online_users": {"user:1", "user:42", "user:77"},    // Set
-  "leaderboard": [(100, "alice"), (90, "bob")],         // Sorted Set (score, member)
-}
+"user:42"       → Hash map  { name: "Alice", email: "alice@..." }
+"session:abc"   → String    "user_42"
+"counter:views" → String    "100342"   (atomic INCR)
+"cart:42"       → List      ["item1", "item2", "item3"]
+"online_users"  → Set       {"user:1", "user:42", "user:77"}
+"leaderboard"   → Sorted Set [(100, "alice"), (90, "bob")]   (ZADD / ZREVRANGE)
 ```
 
-### Internal Data Structure Selection
+**Internal encoding (memory optimization):**
 
-Redis is smart about internal representations:
-
-| Logical Type | Small (few elements) | Large |
-|-------------|---------------------|-------|
-| Hash | ziplist (compact) | hashtable |
+| Logical Type | Small (few elements) | Large (many elements) |
+|-------------|---------------------|----------------------|
+| Hash | ziplist (compact array) | hashtable |
 | List | quicklist (linked list of ziplists) | — |
-| Set | intset (if all integers) / listpack | hashtable |
+| Set (all integers) | intset | hashtable |
 | Sorted Set | ziplist | skiplist + hashtable |
 
-This saves memory for small structures (most real-world keys are small).
+Small structures use compact encodings that save memory — most real-world keys are small.
 
-## TTL and Expiry
+### Solution B — TTL and Key Expiry
 
-Keys can have an expiry time. Two strategies for expiry:
+Two complementary strategies run simultaneously:
 
-### Lazy Expiry (Passive)
-Don't scan for expired keys. On every `get()`, check if the key is expired — if so, delete and return null.
+**Passive (lazy) expiry:** On every `GET`, check `expires_at`; if expired, delete and return null. Zero scanning overhead; expired keys persist until accessed.
 
-**Pros**: No overhead for scanning  
-**Cons**: Expired keys linger in memory until accessed
-
-### Active Expiry (Active)
-Periodically sample random keys with TTLs. If a key is expired, delete it. Repeat until < X% of sampled keys are expired.
+**Active expiry:** Background task runs every 100ms, samples 20 random keys with TTLs, deletes expired ones. Repeats until < 25% of sampled keys are expired.
 
 ```python
-# Every 100ms:
-for _ in range(20):          # sample 20 random keys with TTLs
+# Every 100ms (simplified Redis active expiry):
+for _ in range(20):
     key = random_key_with_ttl()
     if is_expired(key):
         delete(key)
+# If > 25% expired: repeat immediately (burst mode)
 ```
 
-**Real Redis**: Combines both — lazy + active sampling. Ensures expired keys don't accumulate while keeping CPU overhead low.
+Combining both ensures expired keys don't accumulate while keeping CPU overhead low.
 
-## Eviction Policies
+### Solution C — Eviction Policies
 
 When memory is full and a new key must be stored:
 
-| Policy | Behavior |
-|--------|---------|
-| `noeviction` | Return error on writes when memory full |
-| `allkeys-lru` | Evict least recently used key from all keys |
-| `volatile-lru` | Evict LRU key, only from keys with TTL set |
-| `allkeys-lfu` | Evict least frequently used key |
-| `volatile-lfu` | Evict LFU key, only from keys with TTL |
-| `allkeys-random` | Evict a random key |
-| `volatile-ttl` | Evict key with shortest remaining TTL |
+| Policy | Behavior | Use When |
+|--------|---------|---------|
+| `noeviction` | Return error on writes | Cache must not silently drop data |
+| `allkeys-lru` | Evict least recently used (all keys) | Pure cache — evict cold data |
+| `volatile-lru` | LRU eviction from TTL-set keys only | Mix of cache and persistent keys |
+| `allkeys-lfu` | Evict least frequently used (all keys) | Skewed access patterns (hot keys) |
+| `volatile-ttl` | Evict key with shortest remaining TTL | Session cache |
+| `allkeys-random` | Evict a random key | Uniform access distribution |
 
-**LRU approximation**: Redis doesn't maintain a true LRU list (expensive). Instead, it samples a configurable number of random keys (default 5) and evicts the one least recently used. Good enough in practice.
+**LRU approximation:** True LRU requires a linked list scan over all keys — expensive. Redis instead samples N random keys (configurable, default 5) and evicts the least recently used among the sample. Close enough in practice; tunable via `maxmemory-samples`.
 
-## Persistence
+### Solution D — Persistence
 
-### RDB (Redis Database) Snapshots
-Periodically fork the process and write the entire dataset to disk as a binary snapshot file.
+**RDB (Snapshot):** Fork process, child serializes full dataset to binary file atomically.
 
 ```
-Fork:  Parent continues serving requests (copy-on-write pages)
-       Child serializes full dataset → writes rdb file atomically
+save 900 1       # snapshot if ≥1 key changed in 15 minutes
+save 60 10000    # snapshot if ≥10,000 keys changed in 60 seconds
 ```
 
-**Config**: `save 900 1` (save if at least 1 key changed in 900s), `save 60 10000` (if 10k changes in 60s)
+Pros: Fast restarts (load single file), compact file, point-in-time backup.  
+Cons: Data loss between snapshots; fork is expensive on large datasets (copy-on-write pages).
 
-**Pros**: Compact; fast restart (load snapshot)  
-**Cons**: Potential data loss (last snapshot minus current time); forking is expensive for large datasets
-
-### AOF (Append-Only File)
-Log every write operation. On restart, replay the log.
+**AOF (Append-Only File):** Log every write command. Replay on restart.
 
 ```
-AOF log:
-  *3\r\n$3\r\nSET\r\n$6\r\nuser42\r\n$5\r\nAlice\r\n    ← SET user42 Alice
-  *2\r\n$3\r\nDEL\r\n$6\r\nuser42\r\n                    ← DEL user42
+fsync: always    # max durability, max latency (every write synced to disk)
+fsync: everysec  # at most 1 second data loss  (recommended)
+fsync: no        # OS decides; fastest; most data loss risk
 ```
 
-**fsync strategies**:
-- `always`: fsync on every write. Maximum durability; maximum latency.
-- `everysec`: fsync every second. At most 1 second data loss. (Recommended)
-- `no`: Let OS decide. Fastest; most data loss risk.
+AOF rewrite (compaction): periodically replay state and write minimal command set, discarding redundant operations (SET then DEL reduces to nothing).
 
-**AOF rewrite**: AOF file grows indefinitely. Periodically compact: replay + write minimal set of commands to reconstruct current state.
+Pros: Better durability than RDB.  
+Cons: Larger files; slower restart (replay entire log).
 
-**Pros**: Better durability than RDB  
-**Cons**: Larger files; slower restart (replay log)
+**Production recommendation:** Enable both — RDB for fast restarts and backup; AOF `everysec` for durability. Redis uses AOF on restart if it exists, falls back to RDB.
 
-**Recommended**: Use both — RDB for fast restarts, AOF for durability. Redis will use AOF on restart if it exists.
+### Solution E — Replication (High Availability)
 
-## Replication
-
-### Master-Replica Architecture
-
-One primary (master) accepts writes; replicas receive replication stream.
+**Master-Replica:**
 
 ```
-Write → Master → replication stream → Replica 1
-                                    → Replica 2
-                                    → Replica 3
-Read  → Any Replica (or Master for strong consistency)
+Write  → Master ──replication stream──> Replica 1
+                                     → Replica 2
+Read   → Any Replica (or Master for strong consistency)
 ```
 
-**Replication process**:
-1. Replica connects to master
-2. Master sends full RDB snapshot to replica (full sync)
-3. During snapshot transfer, buffer new commands
-4. After snapshot loaded: stream buffered commands + ongoing commands (partial sync)
-5. On reconnect: partial resync from last offset (no full sync needed if replica is not too far behind)
+Replication is asynchronous — master acks write before replica confirms. Replica may lag by milliseconds.
 
-**Replication is asynchronous**: Master acks write before replica confirms. Replica may lag.
-
-### Sentinel (High Availability)
-
-Sentinel monitors master. On master failure: elect new master from replicas; repoint replicas and clients.
+**Sentinel (automatic failover):**
 
 ```
-Sentinel 1
-Sentinel 2   → Monitor master, vote for failover
-Sentinel 3
+Sentinel 1 \
+Sentinel 2  ─→ Monitor master; vote for failover (quorum: 2 of 3)
+Sentinel 3 /
 
 Master fails:
-  → Sentinels agree (quorum): master is down
-  → Elect new master (best replica by replication offset)
-  → Notify other replicas to follow new master
+  → Sentinels agree: master is down
+  → Elect best replica (highest replication offset)
+  → Reconfigure replicas to follow new master
   → Notify clients of new master address
 ```
 
-**Clients must support Sentinel**: Connect to Sentinel, not directly to master. Sentinel returns current master address.
+Clients connect to Sentinel, not master directly. Sentinel returns current master address.
 
-## Clustering (Redis Cluster)
+### Solution F — Redis Cluster (Horizontal Scale)
 
-For horizontal scaling beyond one master.
-
-### Hash Slots
-
-Redis Cluster uses 16,384 hash slots. Each key is assigned to a slot: `slot = CRC16(key) % 16384`.
-
-Slots distributed across master nodes:
+**Hash slots:** 16,384 slots total. Each key maps to a slot: `slot = CRC16(key) % 16384`.
 
 ```
-Node 1 (master): slots 0–5460     + Replica 1a, 1b
-Node 2 (master): slots 5461–10922 + Replica 2a, 2b
+Node 1 (master): slots    0–5460   + Replica 1a, 1b
+Node 2 (master): slots 5461–10922  + Replica 2a, 2b
 Node 3 (master): slots 10923–16383 + Replica 3a, 3b
 ```
 
-**Clients must be cluster-aware**: Map key → slot → node. Smart clients cache this mapping.
-
+**Cluster-aware client:**
 ```python
 slot = crc16(key) % 16384
 node = slot_to_node_map[slot]
 connection = pool.get_connection(node)
 result = connection.get(key)
+# On MOVED error: update local slot map, retry on correct node
 ```
 
-**MOVED redirect**: If a client sends a command to the wrong node, that node returns `MOVED <slot> <host:port>`. Client redirects to correct node and updates its slot map.
+**Resharding (adding a node):** Move slots from existing nodes to the new node. During migration, keys in a moving slot exist on both nodes; `MIGRATING` / `IMPORTING` states handle in-flight requests transparently.
 
-### Resharding (Adding/Removing Nodes)
+---
 
-Move slots from one node to another:
-```
-redis-cli --cluster reshard 127.0.0.1:7000
-  → Move 1000 slots from Node 1 to Node 4 (new node)
-  → During migration: keys in moved slot exist on both nodes
-  → MIGRATING / IMPORTING states handle in-progress slot moves
-```
+## 3. Trade-offs
 
-### Cluster Consistency
+| Decision | Benefit | Risk |
+|----------|---------|------|
+| In-memory only | Sub-millisecond latency | Full data loss on restart without persistence |
+| RDB snapshots | Fast restart; compact backup | Data loss equal to snapshot interval |
+| AOF `everysec` | At most 1-second data loss | Larger files; slower restart |
+| AOF `always` | Zero data loss | Each write waits for fsync; 10× slower |
+| Sentinel HA | Automatic failover without manual ops | Split-brain possible during network partition; false failovers |
+| Redis Cluster | Horizontal scale; petabyte capacity | No cross-slot transactions; multi-key ops restricted to same slot |
+| Hash slots vs consistent hashing | Explicit ownership; easy verification | Fixed slot count (16,384) limits cluster granularity |
+| Async replication | High write throughput | Replica may lag; data loss on master failure before replication |
+| LRU approximation (sampling) | O(1) eviction decision | Not true LRU; some less-optimal evictions |
 
-Redis Cluster is **AP** by default:
+**Sentinel vs Cluster:**
+- **Sentinel:** HA for a single master with replicas. Failover is automatic, but capacity is bounded by one master's memory.
+- **Cluster:** Horizontal scaling across many masters. Required when data exceeds one server's memory.
+
+**Redis Cluster consistency (AP by default):**
 - Writes acked before replication to replicas
-- On partition: both sides may accept writes (split-brain)
-- Can configure `min-replicas-to-write` to require replica sync before acking (more CP, lower availability)
+- On network partition: both sides may accept writes (split-brain)
+- `min-replicas-to-write` forces replica acknowledgment before ack (more CP, lower availability)
 
-## Pub/Sub
+---
 
-Redis supports publish/subscribe messaging:
+## 4. Best Industrial Approach
 
-```
-Publisher: PUBLISH channel "message"
-Subscriber: SUBSCRIBE channel → blocks, receives messages
+**Twitter:** Uses Redis heavily for timeline caches (pre-built feeds as sorted sets), session storage, and rate limiting counters. Twemproxy (their Redis proxy) shards across many Redis nodes — replaced by Redis Cluster in newer deployments.
 
-Channels: Exact name match
-Pattern subscribe: PSUBSCRIBE news.* → receives news.sports, news.tech, etc.
-```
+**GitHub:** Uses Redis for caching Rails fragment caches, session data, and pub/sub for real-time notifications (Action Cable).
 
-**Limitation**: No persistence — messages are lost if there are no subscribers. For durable messaging, use Streams (Redis 5.0+).
+**Stripe:** Redis for idempotency key storage with TTL-based eviction. Each payment API call stores its idempotency key in Redis; duplicates return cached results.
 
-## Redis Streams (Kafka-lite)
+**Production configuration:**
 
-Append-only log, like Kafka but simpler:
+| Concern | Configuration | Reason |
+|---------|--------------|--------|
+| Persistence | AOF `everysec` + RDB `save 60 10000` | Balance durability and performance |
+| Eviction | `allkeys-lru` (pure cache) or `volatile-lru` (mixed) | Evict cold data before exhausting memory |
+| Memory | Set `maxmemory` to 75% of available RAM | Leave headroom for AOF rewrite, fork overhead |
+| HA | Redis Sentinel (3 sentinels, quorum = 2) | Automatic failover without manual intervention |
+| Scale-out | Redis Cluster (3+ masters, 1+ replica each) | When data exceeds single-node memory |
+| LRU samples | `maxmemory-samples 10` | Better LRU accuracy at minimal CPU cost |
+| Slow log | `slowlog-log-slower-than 1000` | Alert on commands taking > 1ms |
 
-```
-XADD stream_name * field1 value1 field2 value2
-XREAD COUNT 10 STREAMS stream_name 0    ← read from beginning
-XREAD COUNT 10 STREAMS stream_name $    ← read only new messages
+**Managed services — when to use:**
 
-Consumer groups (like Kafka consumer groups):
-XGROUP CREATE stream_name mygroup $ MKSTREAM
-XREADGROUP GROUP mygroup consumer1 COUNT 10 STREAMS stream_name >
-XACK stream_name mygroup message_id     ← acknowledge processing
-```
+| Service | Use When |
+|---------|---------|
+| AWS ElastiCache (Redis) | AWS-native apps; managed patching, failover, backup |
+| Google Cloud Memorystore | GCP workloads; Valkey/Redis compatible |
+| Azure Cache for Redis | Azure-native; enterprise tiers with geo-replication |
+| Self-hosted Redis Cluster | Need Redis Cluster Mode, custom plugins, or data residency control |
 
-## Interview Tips
-
-- Know the internal data structures (skiplist for sorted sets, ziplist for small collections) — shows depth.
-- Explain lazy vs active expiry — classic follow-up question.
-- Replication + Sentinel vs Cluster: use Sentinel for HA with one primary; Cluster for horizontal scaling.
-- Hash slot design (16,384 slots) is cleaner than consistent hashing for Redis — explain why: slot ownership is explicit and verifiable.
-- Persistence: RDB for recovery speed, AOF for durability, use both in production.
-- Eviction policy: `allkeys-lru` for pure cache; `volatile-lru` if you mix cache and persistent data in the same Redis.
+**Scalability playbook:**
+1. Start with a single Redis node + AOF `everysec` — handles most production loads
+2. Add Sentinel when downtime on node failure is unacceptable — 3 sentinels, quorum 2
+3. Add Redis Cluster when data exceeds one node's RAM or write throughput exceeds one master
+4. Use pipelining and multi/exec for batch operations — reduces round trips by 10–100×
+5. Use hash tags `{user_id}` to co-locate related keys on the same slot — enables multi-key atomic operations in Cluster mode
+6. Monitor `keyspace_hits` / `keyspace_misses` ratio — target > 90% hit rate; tune `maxmemory-samples` and TTLs if below

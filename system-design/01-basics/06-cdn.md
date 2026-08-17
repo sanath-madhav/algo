@@ -1,122 +1,116 @@
-# Content Delivery Network (CDN)
+# CDN — Content Delivery Network
 
-## What It Does
+---
 
-A CDN is a geographically distributed network of servers (called **Points of Presence** or **PoPs**) that cache content close to end users. The goal: reduce latency by serving content from a server near the user, rather than from a distant origin server.
+## 1. Problem
 
-```
-Without CDN:
-  User (London) ─────────────────────────> Origin (Virginia) [~100ms]
+When all content is served from a single origin server:
 
-With CDN:
-  User (London) ──> CDN PoP (London) [~5ms]
-                    CDN PoP ──> Origin (if miss) [100ms, but cached]
-```
+- **Geographic latency:** A user in Tokyo fetching content from a Virginia server experiences 150–200ms of network latency — before any processing.
+- **Origin overload:** Every user worldwide hammers the same servers. A viral video or global product launch takes down the origin.
+- **Bandwidth cost:** Transferring large assets (images, video, JS bundles) from origin to every user globally is expensive.
+- **No DDoS protection:** Volumetric attacks hit the origin directly.
+- **Slow initial load:** Cold caches after a deploy mean every user gets origin latency until caches warm.
 
-## How It Works
+---
 
-1. User requests `https://example.com/logo.png`
-2. DNS resolves the CDN's hostname (via Anycast or GeoDNS) to the nearest PoP
-3. PoP checks its cache:
-   - **Cache hit**: Return cached asset immediately
-   - **Cache miss**: Fetch from origin, cache it, return to user
-4. Subsequent requests for the same asset from nearby users hit the PoP cache
+## 2. Solutions
 
-## Push vs Pull CDN
+### Solution A — Pull CDN (Most Common)
 
-### Pull CDN (Most Common)
-CDN fetches content from origin on first request (cache miss), caches it for subsequent requests.
+CDN fetches content from origin on first request (cache miss), caches it at the edge PoP, serves all subsequent requests from cache.
 
 ```
-First request:  User → CDN miss → Origin → CDN caches → User
-Later requests: User → CDN hit → User (fast)
+First request (Tokyo):
+  User → Tokyo PoP → cache miss → Virginia origin → cache → User
+  Latency: 180ms (origin RTT)
+
+Subsequent requests (Tokyo):
+  User → Tokyo PoP → cache hit → User
+  Latency: 5ms (edge RTT)
 ```
 
-**Pros**: Simple setup; CDN manages what gets cached based on actual demand  
-**Cons**: First user after expiry gets a slow response (cache miss penalty)
+Origin only handles cache misses — a tiny fraction of total traffic.
 
-**Examples**: CloudFront, Cloudflare, Fastly
+### Solution B — Push CDN
 
-### Push CDN
-You proactively upload content to CDN nodes before users request it.
+You proactively upload content to CDN PoPs before users request it. Used for large, known files (software installers, game patches, pre-recorded video).
 
 ```
-You → Upload to CDN nodes → (cached everywhere preemptively)
-User → CDN hit (always)
+You → CDN upload API → propagates to all PoPs
+User → nearest PoP → always a cache hit
 ```
 
-**Pros**: No cache miss on first request; good for large, predictable content  
-**Cons**: Requires managing uploads; wastes storage for rarely accessed content  
-**Use when**: Known large files (game downloads, video files, software releases)
-
-## Cache Control Headers
-
-The origin server controls CDN caching behavior via HTTP headers.
+### Solution C — Cache-Control via HTTP Headers
 
 ```
-Cache-Control: max-age=86400, public        → Cache for 24 hours, anyone can cache
-Cache-Control: no-store                      → Never cache (sensitive data)
-Cache-Control: no-cache                      → Cache but revalidate before serving
-Cache-Control: private                       → Browser only, not CDN
-Cache-Control: stale-while-revalidate=3600  → Serve stale while refreshing in background
-ETag: "abc123"                               → Version identifier for conditional requests
-Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT
+Cache-Control: max-age=86400, public       → CDN caches for 24 hours
+Cache-Control: no-store                     → Never cache (auth pages)
+Cache-Control: s-maxage=3600               → CDN cache 1h; browser cache separate
+Cache-Control: stale-while-revalidate=600  → Serve stale while fetching fresh
+ETag: "a3f9b2c1"                            → Version hash for conditional requests
 ```
 
-**Conditional requests** (reduce bandwidth):
+### Solution D — Cache Busting
+
+Append a content hash to filenames so CDN caches assets forever. A new deploy produces new filenames, bypassing the old cache automatically.
+
 ```
-Client: GET /logo.png, If-None-Match: "abc123"
-Server: 304 Not Modified (no body — client uses cached copy)
+app.js        → app.a3f9b2.js   (cache forever: max-age=31536000, immutable)
+style.css     → style.7d21e3.css
 ```
 
-## What to Cache on a CDN
+HTML files remain un-versioned with a short TTL so they always fetch fresh asset manifests.
 
-| Content Type | Cache? | TTL |
-|-------------|--------|-----|
-| Images, fonts, icons | Yes | Days to weeks |
-| JS/CSS bundles (with hash in filename) | Yes | Years (immutable) |
-| HTML pages | Sometimes (careful) | Minutes to hours |
-| API responses | Sometimes (public, read-heavy) | Seconds to minutes |
-| Auth-gated content | No | — |
-| User-specific data | No | — |
+### Solution E — Edge Functions
 
-**Cache-busting**: Append content hash to filenames (`app.a3f9b2.js`) so CDN caches indefinitely; new deploys produce new filenames, bypassing old cache automatically.
+Run application code at CDN PoPs. Zero-latency decisions for routing, auth, A/B testing, personalization — without a round-trip to origin.
 
-## CDN Features Beyond Caching
+```
+Request → CDN edge function (runs in ~2ms at PoP):
+  → Auth check (JWT validation at edge)
+  → A/B assignment (route to experiment variant)
+  → Geo-based redirect
+  → Bot detection and blocking
+```
 
-### DDoS Protection
-CDN absorbs volumetric attacks at the edge. Cloudflare, for example, processes enormous traffic at PoPs and filters malicious traffic before it reaches origin.
+---
 
-### SSL/TLS Termination
-CDN handles TLS at the edge — faster handshakes for users, reduced load on origin.
+## 3. Trade-offs
 
-### WAF (Web Application Firewall)
-Block malicious requests at the CDN edge (SQLi, XSS, bot traffic, IP reputation).
+| Decision | Benefit | Cost/Risk |
+|----------|---------|----------|
+| Pull CDN | Zero maintenance; warms naturally | First-user-after-expiry gets origin latency |
+| Push CDN | No cold-start; guaranteed cache hit | Must manage uploads; wastes storage for rarely-accessed content |
+| Long TTL | Maximum cache efficiency | Stale content until TTL expires; need cache busting |
+| Short TTL | Fresh content | Higher origin load; partial CDN benefit |
+| Edge functions | Latency-free logic at edge | Limited compute environment; can't access origin DB directly |
+| Cache everything | Maximum speed | Accidentally caching auth-gated or user-specific content is a security incident |
 
-### Image Optimization
-On-the-fly resizing, format conversion (WebP, AVIF), compression. Serve the right size for each device.
+**The staleness risk:** Caching HTML pages aggressively means users see an outdated page after a deploy. Solution: keep HTML TTL short (5 minutes) or use Surrogate-Control headers that CDNs respect but browsers ignore.
 
-### Edge Functions / Edge Computing
-Run code at CDN PoPs (Cloudflare Workers, Lambda@Edge). For A/B testing, authentication, request transformation without hitting origin.
+---
 
-### Video Streaming
-Chunked video delivery (HLS, MPEG-DASH). CDN handles segment delivery; origin handles transcoding.
+## 4. Best Industrial Approach
 
-## CDN Invalidation
+**Cloudflare** is the most widely adopted CDN globally — free tier, DDoS protection included, edge functions (Workers), and image optimization.
 
-When you update content, you need to purge the old cached version.
+**AWS CloudFront** — tight AWS integration; signed URLs for private content; Lambda@Edge for complex routing; used by Amazon.com, Twitch.
 
-- **Purge by URL**: Invalidate specific assets immediately
-- **Purge by tag**: Tag related assets; purge all tagged items at once (Fastly, Cloudflare)
-- **Wait for TTL**: Simplest; acceptable if TTL is short or staleness is OK
+**Fastly** — used by GitHub, Spotify, The New York Times. Instant purge (< 150ms globally), surrogate keys for surgical invalidation.
 
-**Soft purge / Stale-while-revalidate**: Mark as stale but serve stale content while fetching fresh. Zero downtime, no cache miss penalty.
+**Production static asset pattern (universal):**
+1. Build pipeline generates content-hashed filenames
+2. Upload to S3 (or GCS)
+3. CloudFront (or Cloudflare) in front of S3
+4. `Cache-Control: public, max-age=31536000, immutable` on all hashed assets
+5. HTML: `Cache-Control: no-cache` with `ETag` for conditional requests
+6. Purge HTML/manifest on deploy; hashed assets never need purging
 
-## Interview Tips
+**Video delivery pattern (Netflix/YouTube):**
+- Segment video into 2–10 second chunks
+- CDN caches chunks at edge; serves HLS/DASH segments
+- Pre-warm CDN for anticipated viral content (batch push before publish)
+- Multi-CDN strategy: route between providers based on real-time performance to prevent single-CDN outage
 
-- CDN is one of the first optimizations to mention for any global or high-traffic system.
-- Distinguish between cacheable (static) and non-cacheable (dynamic, auth-gated) content.
-- Cache-busting with filename hashes is essential for zero-downtime deploys — always mention it.
-- For API responses, mention surrogate keys/cache tags as a way to surgically invalidate related responses.
-- Edge functions are a newer pattern for moving logic closer to the user — relevant for personalization, auth, geo-routing.
-- Major CDNs to know: **Cloudflare**, **AWS CloudFront**, **Fastly**, **Akamai**.
+**Security:** CDN is your first line of DDoS defense. Enable Cloudflare or AWS Shield at the CDN layer. Never expose origin IP publicly — all traffic must flow through CDN.

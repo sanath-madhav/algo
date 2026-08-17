@@ -1,188 +1,111 @@
 # Databases
 
-## SQL vs NoSQL: The Core Decision
+---
 
-The choice isn't "SQL is old" vs "NoSQL is modern." It's a trade-off between the guarantees you need and the access patterns you have.
+## 1. Problem
 
-## Relational Databases (SQL)
+Every application needs to persist data. The challenge is not just storage — it is choosing the right storage model for each use case:
 
-Structured data in tables with schemas. Relations via foreign keys. Query with SQL.
+- **Consistency vs. speed:** Financial transactions demand zero inconsistency. A social feed can tolerate 1-second lag.
+- **Structure vs. flexibility:** User profiles change shape over time. Orders have a rigid, auditable schema.
+- **Read patterns vs. write patterns:** Analytics reads scan billions of rows. OLTP writes hit narrow rows millions of times a second.
+- **Relation vs. scale:** Relational joins are powerful but don't distribute easily. NoSQL scales horizontally but loses join capabilities.
+- **Durability vs. latency:** Guaranteed-durable writes are slower. Fast writes risk data loss.
 
-**Examples**: PostgreSQL, MySQL, SQLite, Oracle, SQL Server
+---
 
-### ACID Properties
+## 2. Solutions
 
-Every transaction in a relational DB provides:
+### Solution A — Relational Databases (SQL)
 
-| Property | Meaning | Example |
-|----------|---------|---------|
-| **Atomicity** | All operations succeed or all fail together | Bank transfer: debit + credit succeed or neither does |
-| **Consistency** | DB moves from one valid state to another | Foreign key constraints enforced |
-| **Isolation** | Concurrent transactions don't interfere | Two users buying last ticket don't both succeed |
-| **Durability** | Committed transactions survive crashes | Data on disk, not just memory |
+Tables with fixed schemas. Rows related via foreign keys. Query with SQL.
 
-### Isolation Levels (common source of bugs)
+**ACID guarantees:**
 
-| Level | Dirty Reads | Non-repeatable Reads | Phantom Reads |
-|-------|------------|---------------------|--------------|
-| Read Uncommitted | Possible | Possible | Possible |
-| Read Committed | Safe | Possible | Possible |
-| Repeatable Read | Safe | Safe | Possible |
-| Serializable | Safe | Safe | Safe |
+| Property | Meaning | Why It Matters |
+|----------|---------|---------------|
+| Atomicity | All operations in a transaction succeed or all fail | A payment debit + credit never partially apply |
+| Consistency | Every transaction brings DB from one valid state to another | Foreign key constraints always enforced |
+| Isolation | Concurrent transactions don't interfere with each other | Two users can't both buy the last item |
+| Durability | Committed data survives crashes | Data written to disk WAL before ack |
 
-PostgreSQL default: Read Committed. MySQL (InnoDB) default: Repeatable Read.
+**When to use SQL:** Complex relationships, multi-entity ACID transactions, ad-hoc queries, financial or inventory systems.
 
-### Indexing
+### Solution B — Key-Value Stores
 
-An index is a data structure (usually B-tree) that speeds up lookups at the cost of write overhead and storage.
+Dictionary: key → value. Simplest model, highest throughput, lowest latency.
 
-```sql
--- Without index: full table scan O(n)
-SELECT * FROM users WHERE email = 'user@example.com';
+**Examples:** Redis, DynamoDB, etcd  
+**Use for:** Sessions, caches, counters, feature flags, distributed locks, rate limit counters.
 
--- With index: B-tree lookup O(log n)
-CREATE INDEX idx_users_email ON users(email);
-```
+### Solution C — Document Stores
 
-**Types**:
-- **B-tree**: Default; good for range queries, sorting, equality
-- **Hash**: Only equality; faster than B-tree for exact matches
-- **Composite**: Index on multiple columns; order matters
-- **Partial**: Index only rows matching a condition
-- **Full-text**: Inverted index for text search (GIN/GiST in Postgres)
+Store JSON/BSON documents. Flexible schema. Rich queries within a document. No joins needed if you embed related data.
 
-**Covering index**: Index contains all columns needed by the query — no table lookup needed.
+**Examples:** MongoDB, Firestore, CouchDB  
+**Use for:** User profiles, product catalogs, content management, event logs.
 
-### When to Use SQL
-- Complex relationships and joins
-- Need for ACID transactions
-- Schema is well-defined and stable
-- Need for complex ad-hoc queries
-- Financial systems, inventory, user data
+### Solution D — Wide-Column Stores
 
-## NoSQL Databases
+Rows with dynamic column sets. Optimized for massive write throughput across a distributed cluster.
 
-Broad category of databases that don't use relational tables. Each sub-type optimizes for different access patterns.
+**Examples:** Apache Cassandra, HBase, Google Bigtable  
+**Use for:** Time-series data, activity logs, IoT sensor data, messaging, recommendations.
 
-### BASE Properties (NoSQL trade-off)
+### Solution E — Graph Databases
 
-| Property | Meaning |
-|----------|---------|
-| **Basically Available** | System remains available even during partial failures |
-| **Soft state** | State may change over time even without input (replication lag) |
-| **Eventually consistent** | All replicas converge to the same value, eventually |
+Data as nodes and directed edges. Optimized for traversal queries across relationships.
 
-### NoSQL Categories
+**Examples:** Neo4j, Amazon Neptune  
+**Use for:** Social graphs, recommendation engines, fraud detection, knowledge graphs.
 
-#### 1. Key-Value Stores
-Simplest model: dictionary of keys to values. Extremely fast.
+### Solution F — Search Engines
 
-**Examples**: Redis, DynamoDB, etcd  
-**Use cases**: Sessions, caching, counters, feature flags, leaderboards
-
-```
-SET user:session:abc123 "{user_id: 42, exp: 1700000000}"
-GET user:session:abc123
-```
-
-#### 2. Document Stores
-Store documents (usually JSON/BSON). Rich queries within documents; flexible schema.
-
-**Examples**: MongoDB, CouchDB, Firestore  
-**Use cases**: Content management, catalogs, user profiles, event logging
-
-```json
-{
-  "_id": "user_42",
-  "name": "Alice",
-  "preferences": { "theme": "dark", "lang": "en" },
-  "tags": ["premium", "verified"]
-}
-```
-
-**Key feature**: Embed related data in one document → single query; no joins needed.
-
-#### 3. Wide-Column Stores (Column Family)
-Data stored in rows with dynamic columns. Optimized for massive write throughput and time-series data.
-
-**Examples**: Apache Cassandra, HBase, Google Bigtable  
-**Use cases**: Time series, analytics, IoT, messaging, recommendation systems
-
-```
-Row key: user_42
-Columns: event:1700000001 | event:1700000002 | event:1700000003
-```
-
-**Key feature**: Write anywhere in the cluster; linear scale; no single point of failure.
-
-#### 4. Graph Databases
-Data as nodes and edges. Optimized for relationship traversal.
-
-**Examples**: Neo4j, Amazon Neptune, ArangoDB  
-**Use cases**: Social networks, recommendation engines, fraud detection, knowledge graphs
-
-```
-(Alice)-[:FOLLOWS]->(Bob)
-(Alice)-[:LIKES]->(Post:123)
-(Bob)-[:AUTHORED]->(Post:123)
-```
-
-**Key feature**: Graph traversal queries are far more efficient than recursive SQL JOINs.
-
-#### 5. Search Engines
 Inverted indexes for full-text search, faceting, aggregations.
 
-**Examples**: Elasticsearch, OpenSearch, Apache Solr  
-**Use cases**: Site search, log analysis, product search with filters
+**Examples:** Elasticsearch, OpenSearch  
+**Use for:** Product search, log analysis, site search, geospatial queries.
 
-## SQL vs NoSQL Decision Matrix
+---
 
-| Consideration | Favor SQL | Favor NoSQL |
-|--------------|-----------|-------------|
-| Schema | Fixed, well-defined | Flexible, evolving |
-| Relationships | Complex, many joins | Minimal or embedded |
-| Transactions | Multi-entity ACID needed | Single-entity ops OK |
-| Scale | Vertical (mostly) | Horizontal, massive |
-| Query pattern | Ad-hoc, complex | Known access patterns |
-| Consistency | Strong required | Eventual OK |
-| Operational maturity | High (decades of tooling) | Varies by DB |
+## 3. Trade-offs
 
-## Common Database Patterns
+| Database Type | Strength | Weakness | Consistency |
+|---------------|---------|----------|-------------|
+| SQL (PostgreSQL) | ACID, complex queries, joins | Vertical scale ceiling | Strong |
+| Key-Value (Redis) | Sub-millisecond latency, simplicity | No structure, no queries | Varies (eventual to strong) |
+| Document (MongoDB) | Flexible schema, no joins needed | Denormalization drift, no cross-doc ACID | Tunable |
+| Wide-Column (Cassandra) | Massive write throughput, linear scale | No joins, limited queries, eventual | Tunable (quorum) |
+| Graph (Neo4j) | Relationship traversal efficiency | Niche tooling, harder to scale horizontally | Strong |
+| Search (Elasticsearch) | Full-text, facets, aggregations | Not a primary store; eventual consistency | Eventual |
 
-### Read Replicas
-Primary handles writes; replicas handle reads. Scales read throughput linearly.
+**SQL isolation levels matter:**
+- **Read Committed** (PostgreSQL default): Prevents dirty reads. Non-repeatable reads possible.
+- **Repeatable Read** (MySQL InnoDB default): Prevents non-repeatable reads. Phantom reads possible.
+- **Serializable**: Prevents all anomalies. Slowest.
 
+**Indexes are a write-read trade-off:** Every index speeds up reads but slows down writes (index must be updated on every INSERT/UPDATE). Never over-index a write-heavy table.
+
+---
+
+## 4. Best Industrial Approach
+
+**Polyglot persistence** is the universal answer at scale — different databases for different access patterns within the same system.
+
+**Standard production stack:**
 ```
-Write → Primary
-Read  → Replica 1 (or 2 or 3...)
-```
-
-**Risk**: Replication lag — replica may be milliseconds behind primary.
-
-### Connection Pooling
-Database connections are expensive to create. Pool maintains open connections and reuses them.
-
-**Tools**: PgBouncer (Postgres), ProxySQL (MySQL)
-
-### Denormalization
-Intentionally duplicate data to avoid joins at query time. Common in NoSQL and read-heavy systems.
-
-### Polyglot Persistence
-Use different databases for different parts of the system based on access pattern.
-
-```
-User profiles    → PostgreSQL (relational, ACID)
-Product catalog  → Elasticsearch (full-text search)
-Sessions         → Redis (fast key-value)
-Activity logs    → Cassandra (time-series, high write)
-Recommendations  → Graph DB
+User auth/profiles   → PostgreSQL  (ACID, complex queries)
+Sessions/cache       → Redis        (sub-ms, TTL-based expiry)
+Product catalog      → Elasticsearch (search, facets, geo)
+Activity/events      → Cassandra    (time-series, high write)
+Social graph         → PostgreSQL or Neo4j (depends on traversal depth)
+Analytics/reporting  → BigQuery / Redshift / Snowflake (OLAP)
 ```
 
-## Interview Tips
+**Amazon** uses: DynamoDB (orders, catalog), RDS Aurora (transactional), ElastiCache Redis (session/cache), OpenSearch (product search).
 
-- Know ACID cold. Walk through each property with an example — examiners test this.
-- The real question is always: **what are the access patterns?** Let that drive the DB choice, not hype.
-- Polyglot persistence is a mature answer — it shows you don't think one DB fits all.
-- Mention indexes proactively when discussing read performance. Know that indexes slow writes.
-- For any social/recommendation feature: mention graph traversal limitations of SQL and suggest a graph DB or materialized adjacency lists.
-- Cassandra is the canonical answer for time-series/IoT/high-write scenarios.
+**PostgreSQL** is the most capable open-source RDBMS and the default choice for any relational workload. JSONB column type gives document-store flexibility within a relational model.
+
+**DynamoDB** at AWS scale: designed for single-digit millisecond latency at any scale. Requires careful access-pattern-driven design (no ad-hoc queries). Used by Amazon, Lyft, Snap.
+
+**Cassandra** is the production choice for time-series/high-write: Discord processes billions of messages, Netflix handles metadata for 200M subscribers. Always define your partition key around your primary read pattern.

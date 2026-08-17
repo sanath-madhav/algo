@@ -1,111 +1,97 @@
 # Client-Server Architecture
 
-## What It Is
+---
 
-The client-server model is the foundation of nearly every networked application. A **client** initiates requests; a **server** processes them and returns responses. The two communicate over a network using defined protocols.
+## 1. Problem
+
+Every networked application needs a way for one machine to request data or computation from another. Without a defined model, systems are ad-hoc, non-interoperable, and impossible to scale. Specifically:
+
+- **How does a browser ask a server for a webpage?**
+- **How does a mobile app communicate with a backend?**
+- **How do two services in a datacenter talk to each other?**
+- When demand increases, how do you add capacity without rewriting the application?
+- If the server crashes, how does the client know what to do?
+
+---
+
+## 2. Solutions
+
+### Solution A — Request-Response (HTTP)
+The most common model. Client sends a request; server processes it and returns a response. Stateless by design: each request carries all the information needed.
 
 ```
-  Client                     Server
-  ------                     ------
-  Browser / Mobile App       Web Server / API Server
-       |                          |
-       |--- HTTP Request -------->|
-       |                          |--- DB Query --> Database
-       |                          |<-- DB Result --
-       |<-- HTTP Response --------|
+Client                         Server
+  │── GET /api/user/42 ────────>│
+  │                             │── query DB
+  │<── 200 OK { name: "Alice" }─│
 ```
 
-## Core Concepts
+**HTTP Methods map to intent:**
 
-### Request-Response Cycle
-
-1. Client sends an HTTP/HTTPS request (method, URL, headers, optional body)
-2. DNS resolves the hostname to an IP address
-3. TCP connection established (TLS handshake for HTTPS)
-4. Server receives request, processes it, returns response
-5. Client renders or processes the response
-
-### HTTP Methods
-
-| Method | Purpose | Idempotent | Safe |
-|--------|---------|-----------|------|
+| Method | Purpose | Safe? | Idempotent? |
+|--------|---------|-------|-------------|
 | GET | Read resource | Yes | Yes |
 | POST | Create resource | No | No |
-| PUT | Replace resource | Yes | No |
+| PUT | Replace resource | No | Yes |
 | PATCH | Partial update | No | No |
-| DELETE | Remove resource | Yes | No |
+| DELETE | Remove resource | No | Yes |
 
-### HTTP Status Code Groups
-
-| Range | Meaning | Examples |
-|-------|---------|---------|
-| 2xx | Success | 200 OK, 201 Created, 204 No Content |
-| 3xx | Redirect | 301 Permanent, 302 Temporary, 304 Not Modified |
-| 4xx | Client error | 400 Bad Request, 401 Unauthorized, 404 Not Found, 429 Rate Limited |
-| 5xx | Server error | 500 Internal Error, 502 Bad Gateway, 503 Service Unavailable |
-
-## Stateless vs Stateful
-
-### Stateless (HTTP default)
-Each request contains all information needed to process it. Server holds no session state between requests.
-
-**Pros**: Easy to scale horizontally — any server can handle any request.  
-**Cons**: More data per request; auth token must be sent each time.
-
-### Stateful
-Server maintains session data across requests.
-
-**Pros**: Richer server-side context; smaller request payloads.  
-**Cons**: Sticky sessions required; harder to scale; server failure loses state.
-
-**Common pattern**: Keep HTTP stateless; externalize state to Redis or a database (e.g., JWT tokens, session stores).
-
-## Key Protocols
-
-### TCP vs UDP
-
-| TCP | UDP |
-|-----|-----|
-| Connection-oriented | Connectionless |
-| Guaranteed delivery | Best-effort delivery |
-| Ordered packets | No ordering guarantee |
-| Slower | Faster |
-| HTTP, FTP, SMTP | DNS, video streaming, gaming |
-
-### WebSockets
-Bidirectional, persistent connection between client and server. Used for real-time features: chat, live feeds, collaborative editing.
+### Solution B — WebSockets (Persistent Bidirectional)
+Client and server upgrade an HTTP connection to a persistent socket. Either side can push messages at any time.
 
 ```
-Client                    Server
-  |-- HTTP Upgrade -------->|
-  |<-- 101 Switching -------|
-  |<===== Persistent WS ====|==>  (bidirectional)
+Client               Server
+  │── HTTP Upgrade ──>│
+  │<── 101 ───────────│
+  │<══ push event ════│  (server initiates)
+  │══ send message ══>│  (client initiates)
 ```
 
-### Long Polling vs Server-Sent Events (SSE)
-- **Long Polling**: Client holds request open; server responds when data available; client immediately re-polls.
-- **SSE**: Server pushes updates over a single persistent HTTP connection. One-directional (server → client).
+### Solution C — Server-Sent Events (SSE)
+HTTP connection kept open; server pushes a stream of events. One-directional only (server → client).
 
-## N-Tier Architecture
+### Solution D — Long Polling
+Client holds the HTTP request open. Server responds only when there's data. Client immediately re-polls.
 
-Most production systems have multiple tiers:
+### Stateless vs Stateful
 
-```
-Presentation Tier    Application Tier      Data Tier
------------------    ----------------      ---------
-   Browser/App  <-->   API Server    <-->  Database
-                            |
-                        Cache Layer
-                        Message Queue
-```
+| Model | State Stored | Scale Strategy | Risk |
+|-------|-------------|----------------|------|
+| Stateless | On client (JWT, cookie) | Any server handles any request | None — scales freely |
+| Stateful | On server | Sticky sessions required | Server crash loses session |
 
-**Two-tier**: Client talks directly to DB (desktop apps, early web).  
-**Three-tier**: Client → App server → DB. Standard web app.  
-**N-tier**: Additional layers for caching, queuing, microservices.
+**Best practice:** Keep HTTP stateless. Externalize session state to Redis. Send a JWT per request.
 
-## Interview Tips
+---
 
-- Always clarify **what the client is**: browser, mobile app, IoT device, service-to-service? Each has different constraints.
-- When asked about scale, the first lever is making servers stateless so you can add more of them.
-- Distinguish between **latency** (time for one request) and **throughput** (requests per second). They trade off.
-- Know the difference between HTTP/1.1 (sequential), HTTP/2 (multiplexed), and HTTP/3 (QUIC/UDP-based).
+## 3. Trade-offs
+
+| Approach | Latency | Scalability | Complexity | Best For |
+|----------|---------|-------------|------------|---------|
+| HTTP Request-Response | Medium (1 RTT) | Excellent (stateless) | Low | APIs, CRUD, web pages |
+| WebSockets | Very low (persistent) | Moderate (long-lived connections) | Medium | Chat, real-time collaboration, gaming |
+| SSE | Low | Good | Low | Live feeds, notifications, dashboards |
+| Long Polling | Medium-High | Moderate | Low-Medium | Simple near-real-time without WS |
+
+**Stateless trade-off:** Every request carries auth token → slightly more bytes per request. Worth it: any server handles any request, horizontal scaling is trivial.
+
+**WebSocket trade-off:** Persistent connections consume server resources even when idle. Need connection pooling and heartbeats. Harder to load balance (must route by connection, not request).
+
+---
+
+## 4. Best Industrial Approach
+
+**REST over HTTPS** is the universal baseline for APIs. All major platforms (AWS, Google, Stripe, Twilio) expose REST APIs.
+
+**WebSockets** for real-time: Slack, Discord, Figma, Google Docs all use WebSockets for their collaborative/live features.
+
+**SSE** where push is one-directional and simplicity matters: GitHub uses SSE for live feed updates.
+
+**Production pattern:**
+- Stateless REST API behind a load balancer
+- JWT tokens for auth (validated per request, no server-side session store)
+- WebSocket server for real-time features, with Redis Pub/Sub for multi-node broadcasting
+- HTTP/2 (multiplexed streams, no head-of-line blocking) for high-concurrency API services
+- HTTP/3 (QUIC) at the CDN edge for mobile users with lossy connections
+
+**Status code discipline matters:** 4xx = client's fault (don't retry blind), 5xx = server's fault (safe to retry with backoff), 429 = rate limited (retry after `Retry-After` header).

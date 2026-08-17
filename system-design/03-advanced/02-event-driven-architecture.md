@@ -1,201 +1,144 @@
 # Event-Driven Architecture
 
-## Core Concept
+---
 
-In event-driven architecture (EDA), components communicate by producing and consuming **events** — immutable records of something that happened. Services are decoupled: producers don't know who consumes their events; consumers don't know who produces them.
+## 1. Problem
+
+Synchronous service-to-service calls create brittle systems at scale:
+
+- **Temporal coupling:** Service A blocks until Service B responds. If B is slow, A is slow. If B is down, A fails.
+- **Fan-out rigidity:** To notify 10 services of a new event, A must know about and call all 10. Adding a new subscriber requires changing A.
+- **Lost events on crash:** A creates an order, then crashes before notifying inventory — the notification is permanently lost.
+- **No audit trail:** Synchronous calls leave no record of what happened. Debugging "why was this user charged?" requires tracing logs across 5 services.
+- **No replay:** If the analytics service was down for 2 hours, all events during that window are gone forever.
+- **Cascading load:** Black Friday traffic spike on the order service immediately cascades to payment, inventory, notification — all buckle simultaneously.
+- **Slow batch processes:** Nightly jobs that process the day's events create delays. Real-time processing requires always-on consumers.
+
+---
+
+## 2. Solutions
+
+### Solution A — Event Pub/Sub
+
+Producer emits an event. Multiple independent consumer groups subscribe. Decoupled: producer doesn't know or care who consumes.
 
 ```
-Traditional (tight coupling):
-  Order Service → HTTP call → Notification Service (blocked, dependent)
-
-Event-driven (loose coupling):
-  Order Service → "OrderPlaced" event → Event Bus
-                                              ├──> Notification Service
-                                              ├──> Inventory Service
-                                              └──> Analytics Service
+Order Service → "OrderPlaced" event → Kafka Topic
+                                          ├──> Payment Consumer Group
+                                          ├──> Inventory Consumer Group
+                                          ├──> Notification Consumer Group
+                                          └──> Analytics Consumer Group
 ```
 
-## Event Types
+### Solution B — Choreography
 
-### Domain Events
-Something meaningful happened in the business domain.
+Each service reacts to events from other services and emits its own events. No central coordinator. The workflow emerges from individual reactions.
+
+```
+OrderService:    on CREATE → emit OrderPlaced
+PaymentService:  on OrderPlaced → process payment → emit PaymentCompleted | PaymentFailed
+InventoryService: on PaymentCompleted → reserve stock → emit StockReserved | StockFailed
+ShippingService: on StockReserved → create shipment → emit ShipmentCreated
+```
+
+### Solution C — Orchestration
+
+A central workflow engine tells each service what to do next. The flow is explicit and centrally monitored.
+
+```
+OrderOrchestrator:
+  1. → PaymentService.processPayment()
+  2. → InventoryService.reserve()
+  3. → ShippingService.createShipment()
+  4. On any failure: run compensating transactions
+```
+
+### Solution D — Outbox Pattern (Critical for Reliability)
+
+Ensures that writing to DB and publishing an event are atomic — either both happen or neither does.
+
+```
+Problem without outbox:
+  1. Write order to DB ✓
+  2. Publish event to Kafka ✗ (crash)
+  → Order exists, but downstream never notified (silent data inconsistency)
+
+Solution — Outbox:
+  Transaction:
+    INSERT INTO orders (...) VALUES (...)
+    INSERT INTO outbox (event_type, payload, status='pending')
+    COMMIT  ← both writes or neither
+
+  Outbox Relay process:
+    SELECT * FROM outbox WHERE status='pending'
+    → publish to Kafka
+    → UPDATE outbox SET status='published'
+```
+
+Debezium (CDC) can replace the relay: it reads the DB's WAL (write-ahead log) and publishes changes as events automatically — no outbox table polling needed.
+
+### Solution E — Event Schema with Versioning
+
+Events are immutable contracts. Schema changes must be backward compatible.
 
 ```json
 {
-  "type": "OrderPlaced",
-  "occurred_at": "2024-01-15T10:30:00Z",
-  "order_id": "ord_abc123",
-  "user_id": "usr_42",
-  "items": [{"sku": "PROD-1", "qty": 2}],
-  "total": 59.99
-}
-```
-
-### Integration Events
-Events shared across service boundaries (may be a subset/transformation of a domain event).
-
-### System Events
-Infrastructure-level events: `NodeAdded`, `HealthCheckFailed`, `ScalingTriggered`.
-
-## Event Anatomy
-
-Good events are:
-- **Immutable**: Once published, never changed
-- **Self-contained**: Carry all context needed for consumers (don't require callbacks)
-- **Named in past tense**: `OrderPlaced`, `PaymentFailed`, `UserDeactivated`
-- **Versioned**: Include schema version for backward compatibility
-
-```json
-{
-  "specversion": "1.0",     // CloudEvents spec
+  "specversion": "1.0",
   "type": "com.example.order.placed",
   "source": "/order-service",
   "id": "evt_xyz789",
   "time": "2024-01-15T10:30:00Z",
-  "datacontenttype": "application/json",
   "schemaversion": "2",
-  "data": { ... }
+  "data": {
+    "order_id": "ord_abc123",
+    "user_id": "usr_42",
+    "total": 59.99
+  }
 }
 ```
 
-## Choreography vs Orchestration
+---
 
-(See also: Microservices file)
+## 3. Trade-offs
 
-### Choreography
-Each service reacts to events independently. No central coordinator knows the full workflow.
+| Approach | Coupling | Visibility | Consistency | Complexity |
+|----------|---------|-----------|-------------|-----------|
+| Choreography | Very low (only event contracts) | Distributed, hard to trace | Eventual | Low per-service, high globally |
+| Orchestration | Medium (orchestrator knows all) | Centralized, easy to monitor | Eventual | Medium, clear workflow |
+| Synchronous calls | High (direct dependency) | Easy to trace | Strong possible | Low |
 
-```
-OrderService:
-  on: PaymentCompleted  → emit: OrderConfirmed
-  on: PaymentFailed     → emit: OrderCancelled
+**Choreography vs Orchestration:**
 
-InventoryService:
-  on: OrderConfirmed    → reserve inventory → emit: InventoryReserved
+| | Choreography | Orchestration |
+|-|-------------|--------------|
+| Business logic location | Distributed across services | Central orchestrator |
+| Adding new step | New service subscribes; zero change to existing services | Orchestrator must be updated |
+| Debugging a failed flow | Aggregate logs from all services | Inspect orchestrator state |
+| SPOF | None | Orchestrator (must be HA) |
+| Use | Simple, stable flows | Complex, long-running, multi-step workflows |
 
-ShippingService:
-  on: InventoryReserved → create shipment → emit: ShipmentCreated
-```
+**Eventual consistency trade-off:** In EDA, services update asynchronously. A user may see "order confirmed" while the inventory service hasn't yet reserved stock. Design the UI to handle intermediate states gracefully ("Your order is being processed").
 
-**Pros**: Highly decoupled; resilient to failures (each service handles its piece independently)  
-**Cons**: Distributed business logic — no single place to see "where is this order in the flow?"; harder to debug; accidental coupling via event contracts
+**Event ordering trade-off:** Events within the same Kafka partition are ordered. Across partitions, order is not guaranteed. Partition by entity ID (order_id, user_id) to guarantee ordering per entity.
 
-### Orchestration
-A central saga orchestrator (stateful workflow service) tells each service what to do.
+---
 
-```
-OrderSaga (orchestrator):
-  1. Call PaymentService.processPayment()
-  2. On success → Call InventoryService.reserve()
-  3. On success → Call ShippingService.createShipment()
-  4. On failure at any step → run compensating transactions
-```
+## 4. Best Industrial Approach
 
-**Pros**: Clear workflow; centralized monitoring; easier to trace failures  
-**Cons**: Orchestrator coupled to all services; single point of failure; can become a bottleneck
+**Uber's event-driven platform:** Kafka-based, with schema registry (Protobuf). Every significant action in the system emits a domain event. Services subscribe to events they care about. Enables real-time analytics, ML feature pipelines, audit trails, and notifications from a single event stream.
 
-**Choosing**: Choreography for simple, few-step flows between stable services. Orchestration for complex, multi-step, long-running workflows.
+**AWS EventBridge + SQS + SNS:** Fully managed event-driven pattern for AWS workloads. EventBridge routes events to targets based on rules. SQS provides durability and retry. SNS provides fan-out.
 
-## Eventual Consistency
+**Confluent Platform (Kafka-managed):** Used by LinkedIn, Netflix, Airbnb. Schema Registry ensures all events conform to schema. ksqlDB enables stream processing with SQL.
 
-In EDA, services update asynchronously — after an event is consumed, not during the original transaction. Reads may see temporarily stale data.
+**Outbox pattern in production:**
+- **Debezium** (CDC): reads PostgreSQL/MySQL WAL; emits every row change as a Kafka event. Zero application-level code needed. Used by Airbnb, Shopify, Zalando.
+- **Transactional outbox:** Application writes to `outbox` table in same transaction. Background job polls and publishes.
+- **Polling interval trade-off:** Poll every 100ms = lower latency, more DB load. Poll every 1s = higher latency, lower load. Debezium CDC has near-zero latency (streams WAL continuously).
 
-```
-User places order:
-  t=0:  OrderService writes order (state: "pending")
-  t=0:  "OrderPlaced" event published
-  t=5ms: PaymentService processes payment
-  t=5ms: "PaymentCompleted" event published
-  t=10ms: OrderService updates order state to "confirmed"
-
-Read at t=3ms: order state may still be "pending" (not yet processed)
-Read at t=15ms: order state is "confirmed"
-```
-
-Design for eventual consistency:
-- Show "processing" state in UI instead of blocking
-- Idempotent consumers: same event processed twice = same outcome
-- Design compensating actions for rollback
-
-## Outbox Pattern
-
-**Problem**: Publishing an event and writing to DB in the same operation is two separate actions. Either can fail independently — leaving them inconsistent.
-
-```
-Naive approach (broken):
-  1. Write order to DB ✓
-  2. Publish event to Kafka ✗ (network failure)
-  → Order saved but event never published; inventory never reserved
-```
-
-**Solution — Outbox pattern**:
-1. Write business data and event to the **same DB transaction** (in an "outbox" table)
-2. A separate **outbox relay** process reads unpublished events and publishes to Kafka
-3. Mark events as published after successful delivery
-
-```
-Transaction:
-  INSERT INTO orders (...)
-  INSERT INTO outbox (event_type, payload, published=false)
-  COMMIT
-
-Outbox relay:
-  SELECT * FROM outbox WHERE published=false
-  Publish to Kafka
-  UPDATE outbox SET published=true WHERE id=?
-```
-
-**Result**: Atomic "write + event" — either both happen or neither does (leverages DB transactions).
-
-Tools: Debezium (CDC-based outbox), custom relay process, Transactional Outbox pattern.
-
-## Event Sourcing
-
-Store the sequence of events that led to the current state instead of storing the current state directly. (See dedicated CQRS/Event Sourcing file for full detail.)
-
-```
-Orders table (traditional): { id: 1, status: "shipped", total: 59.99 }
-
-Events (event sourcing):
-  [OrderPlaced, PaymentProcessed, InventoryReserved, OrderShipped]
-  → Replay to get current state
-```
-
-## CQRS (Command Query Responsibility Segregation)
-
-Separate write model (commands) from read model (queries). Commands go through event-sourced write side; read side subscribes to events and builds optimized query models (projections).
-
-```
-Write side (Command):
-  CreateOrder command → OrderAggregate → OrderPlaced event → Event Store
-
-Read side (Query):
-  OrderPlaced event → update OrderSummaryReadModel (optimized for UI)
-  → Query: GET /orders/42 → reads from read model (fast, denormalized)
-```
-
-## Event Schema Evolution
-
-Events are public contracts. Breaking changes break consumers.
-
-**Backward compatible** (additive):
-- Add optional field: consumers that don't know about it ignore it ✓
-- Never remove or rename required fields
-
-**Breaking changes** (avoid or version):
-- Remove a field consumers depend on
-- Change field type
-- Rename event
-
-**Versioning strategies**:
-- Version in event type: `OrderPlaced.v2`
-- Version in schema registry (Confluent Schema Registry, AWS Glue)
-- Consumer-driven contract testing (Pact)
-
-## Interview Tips
-
-- Lead with the problem EDA solves: coupling, scalability, fan-out. Then the trade-offs: eventual consistency, operational complexity.
-- Outbox pattern is the mature answer to "how do you ensure reliable event publishing?" — it shows you've thought about failure modes.
-- Distinguish choreography from orchestration clearly — this is a common probe question.
-- Eventual consistency: always explain how you handle it from the user's perspective (optimistic UI, "order is processing" state).
-- Event schema versioning is often overlooked by candidates — mentioning it signals production experience.
+**Production recommendation:**
+- Use Kafka for high-throughput event streaming
+- Schema Registry (Avro/Protobuf) for all events — enforces backward compatibility at publish time
+- Outbox + Debezium CDC for reliable event publishing without two-phase commit
+- Orchestration (Temporal.io) for complex multi-step workflows
+- Choreography for simple, decoupled fan-out (notifications, analytics, audit)
